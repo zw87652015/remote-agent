@@ -28,9 +28,10 @@ function scDb() {
   return scDbP;
 }
 const scReq = (mode, fn) => scDb().then(db => new Promise((res, rej) => {
-  const rq = fn(db.transaction('s', mode).objectStore('s'));
-  rq.onsuccess = () => res(rq.result);
-  rq.onerror = () => rej(rq.error);
+  const transaction = db.transaction('s', mode);
+  const request = fn(transaction.objectStore('s'));
+  transaction.oncomplete = () => res(request.result);
+  transaction.onabort = () => rej(transaction.error);
 })).catch(() => null);
 const idbGet = k => scReq('readonly', s => s.get(k));
 const idbPut = (k, v) => scTrackWrite(k, scReq('readwrite', s => s.put(v, k)));
@@ -43,7 +44,7 @@ const computerResumeReady = idbGet('computer-resumes').then(saved => {
   if (saved && Date.now() - saved.at < 5 * 60 * 1000) ovRestoreComputers(saved);
 });
 function saveComputerResume(link) {
-  if (computerSockets.get(link.computer.key) !== link || !link.auth?.resumeId || !computerBindingReady(link)) return;
+  if (linkForComputerKey(link.computer.key) !== link || !link.auth?.resumeId || !computerBindingReady(link)) return;
   const foreground = link.socket === ws && !!link.receive;
   const { chat, ...binding } = link.binding;
   computerResumes.set(link.expectedId, {
@@ -177,21 +178,28 @@ function scSave(key, items, collapsed) {
     if (size === undefined) { size = JSON.stringify(it).length; scItemBytes.set(it, size); }
     return sum + size;
   }, 0);
-  return Promise.all([idbPut('h:' + key, { items, collapsed }), idbPut('m:' + key, { n: items.length, bytes, updated })]);
+  return scTrackWrite('h:' + key, scReq('readwrite', s => {
+    s.put({ n: items.length, bytes, updated }, 'm:' + key);
+    return s.put({ items, collapsed }, 'h:' + key);
+  }).then(result => result !== null));
 }
 // Sessions saved before the native database existed (IndexedDB) are copied over once.
 async function scMigrate() {
   const n = nativeHist();
   if (!n || store.get('histMig1')) return;
-  for (const mk of (await idbKeys() || []).map(String).filter(k => k.startsWith('m:'))) {
+  const keys = await idbKeys();
+  if (!keys) return;
+  let migrated = true;
+  for (const mk of keys.map(String).filter(k => k.startsWith('m:'))) {
     const key = mk.slice(2), version = scVersion(key), h = await idbGet('h:' + key);
-    if (version === scVersion(key) && !scClearing(key) && h?.items && !n.histGet(key)) await scSave(key, h.items, h.collapsed || []);
+    if (version !== scVersion(key) || scClearing(key) || n.histGet(key)) continue;
+    if (!h?.items || !await scSave(key, h.items, h.collapsed || [])) migrated = false;
   }
-  store.set('histMig1', 1);
+  if (migrated) store.set('histMig1', 1);
 }
 setTimeout(scMigrate, 2000);
 const scKeyFor = sess => `${currentComputer()?.id || '-'}|${currentApp || '?'}|${currentComputer()?.windowId || ''}|${sess}`;
-// A newer copy of a row replaces the stored one, except where the stored one holds more (thought text, task items).
+// Some partial updates omit content already read for the same native row.
 function scKeep(prev, it) {
   if (!prev) return it;
   if (it.k === 'thinking' && prev.k === 'thinking') {
@@ -199,6 +207,8 @@ function scKeep(prev, it) {
     if (body(prev.t).length > body(it.t).length) { const m = { ...it, t: prev.t }; delete m.more; return m; }
   }
   if (it.k === 'tasks' && prev.k === 'tasks' && prev.items && !it.items && prev.done === it.done && prev.total === it.total) return { ...it, items: prev.items };
+  if (currentApp === 'codex' && prev.k === it.k && prev.src === it.src && (it.k === 'assistant' || it.k === 'tool')
+    && prev.images?.length && !it.images?.length) return { ...it, images: prev.images, imageRefs: prev.imageRefs, imagePaths: prev.imagePaths };
   return it;
 }
 // Native Codex order numbers can restart; align the cached transcript with the live tail by message ID.
@@ -238,9 +248,9 @@ function scDrain(force = false) {
     if (scClearing(key)) continue;
     if (pending.saving) { saves.push(pending.saving); continue; }
     const { items, collapsed } = scSnapshot(pending);
-    pending.saving = Promise.resolve(scSave(key, items, collapsed)).then(() => {
-      if (scPending.get(key) === pending) scPending.delete(key);
-    });
+    pending.saving = Promise.resolve(scSave(key, items, collapsed)).then(saved => {
+      if (saved && scPending.get(key) === pending) scPending.delete(key);
+    }).finally(() => { pending.saving = null; });
     saves.push(pending.saving);
   }
   return Promise.all(saves);
@@ -641,7 +651,7 @@ function pruneEchoes(chat) {
   pendingEchoes = pendingEchoes.filter(p => {
     // A send that vanished with a dead socket would otherwise spin "发送中…" forever.
     if (!p.confirmed && Date.now() - p.at > 120000) return false;
-    if (p.sel !== viewSel) return true;
+    if (!echoInSelection(p)) return true;
     if (p.messageId && humans.some(it => it.i === p.messageId)) return false;
     p.represented = false;
     if (p.kind === 'queue' || p.queueId) {
@@ -666,7 +676,7 @@ function pruneEchoes(chat) {
   });
 }
 function pendingEchoEls() {
-  return pendingEchoes.filter(p => p.kind === 'chat' && p.sel === viewSel).map(p => {
+  return pendingEchoes.filter(p => p.kind === 'chat' && echoInSelection(p)).map(p => {
     const el = renderItem({ i: 'pending:' + p.requestId, k: 'human', t: p.text, images: p.images });
     el.classList.add('pending');
     el.querySelector('.bubble').hidden = !p.text.trim() && !!p.images?.length;
@@ -683,9 +693,9 @@ function visibleChatItems(items, busy, retained = new Set()) {
   const shown = executionRecordsShown();
   const latestTurn = busy ? Math.max(0, items.findLastIndex(it => it.k === 'human')) : items.length;
   return items.filter((it, n) => {
-    if (it.k === 'tool' && (it.childId || it.children?.length || it.agents?.length)) return true;
+    if (it.k === 'tool' && (it.childId || it.children?.length || it.agents?.length || it.images?.length)) return true;
     if (it.k === 'tool' && retained.has(String(it.i))) return true;
-    if (it.k === 'tool' && it.src === 'codex' && it.kind === 'edit') return true;
+    if (it.k === 'tool' && it.kind === 'edit' && (it.src === 'codex' || it.src === 'devin')) return true;
     if (!executionRecord(it)) return !(it.k === 'tool' && it.done);
     const attention = it.keep || it.b?.some(b => /^(?:run(?! in background)|allow|approve|reject|deny|retry|confirm|continue|accept)\b|^(?:运行|允许|批准|拒绝|重试|确认|继续|接受)/i.test(b))
       || /(?:^|\n)\s*(?:error\b|failed\b|permission denied\b|(?:(?:process|command) )?exit(?:ed)?(?: with)? code[: ]+[1-9]\d*|错误|失败|拒绝)/i.test([it.t, it.output].filter(Boolean).join('\n'));
@@ -697,8 +707,10 @@ function toggleExecutionRecords() {
   renderChat(lastChat, chatStale, false, false);
   showMainMenu();
 }
+function setRenderedChat(chat) {
+  lastChat = chat;
+}
 function renderChat(chat, stale, loading = false, keepReading = true, historyInsertion = false) {
-  if (chat) reconcileSent(chat);
   chat = withMessageTimes(chat);
   rememberChatMessageTime(chat);
   pruneEchoes(chat);
@@ -721,10 +733,11 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
     $('older').disabled = false;
     $('historyStatus').hidden = true;
   }
-  if (chat && !historyExpanded && Number.isFinite(chat.historyBefore)) historyCursor = chat.historyBefore;
-  if (chat?.earlier === true && (currentApp !== 'codex' || !historyExpanded)) historyAtEnd = false;
+  if (chat && !historyExpanded && (currentApp === 'cursor' || Number.isFinite(chat.historyBefore)))
+    historyCursor = chat.historyBefore ?? null;
+  if (chat?.earlier === true && (!['codex', 'cursor'].includes(currentApp) || !historyExpanded)) historyAtEnd = false;
   const paged = currentApp === 'codex' && Number.isFinite(chat?.historyBefore) && !stale && !previousStale;
-  if (chat && previous?.thread === chat.thread && (historyExpanded || paged) && currentApp !== 'devin' && !chat.windowed) {
+  if (chat && previous?.thread === chat.thread && (historyExpanded || paged) && !chat.windowed) {
     const updates = new Map(chat.items.map(it => [it.i, it]));
     const bodies = previous.items.flatMap(item => {
       if (updates.has(item.i)) return [currentApp === 'codex' ? scKeep(item, updates.get(item.i)) : updates.get(item.i)];
@@ -743,10 +756,10 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
       if (!followingChat()) for (const el of itemsEl.children) keep.add(el.dataset.i);
       merged = merged.filter(item => keep.has(String(item.i)));
     }
-    chat = { ...chat, items: merged };
+    chat = { ...chat, items: merged, ...(currentApp === 'devin' && historyExpanded && historyCursor !== null ? { earlier: historyCursor > 0 } : {}) };
   }
   if ((chatTouching || chatMomentum || chatScrolling || turnNavPointer?.dragging) && chat && previous?.thread === chat.thread) {
-    lastChat = chat;
+    setRenderedChat(chat);
     paintGenerationTime();
     deferredScrollRender = true;
     chatBusy = !!chat.busy;
@@ -759,7 +772,7 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
   let restorePosition = !followBottom && !threadChanged && scrollMode === 'freeScroll'
     && (keepReading || historyInsertion) ? chatReadingPosition() : null;
   noteChatLayoutChange();
-  lastChat = chat; updateTitle();
+  setRenderedChat(chat); updateTitle();
   paintGenerationTime();
   paintWorkdir(chat?.workdir);
   if (chat && 'context' in chat) renderContext(chat.context);
@@ -769,7 +782,9 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
   $('emptyHint').hidden = loading || imageOnly || !!chat?.loginRequired;
   $('older').hidden = !chat || chat.earlier === false;
   $('pickMode').hidden = currentApp === 'devin' || currentApp === 'cursor' || !chat?.mode;
-  $('pickModel').hidden = !supportsCapability('model') || (currentApp === 'codex' && (chatStale || !chat?.model));
+  // A native Codex thread can be ready before its first model is selected.
+  // The picker must remain available so the user can choose that model.
+  $('pickModel').hidden = !supportsCapability('model') || (currentApp === 'codex' && chatStale);
   if (chat?.mode) { $('pickMode').textContent = chat.mode === 'Bypass Permissions' ? '⚠绕过' : chat.mode; $('pickMode').title = chat.mode; }
   $('pickMode').classList.toggle('bypass', chat?.mode === 'Bypass Permissions');
   const mdl = chat?.model || '模型';
@@ -817,7 +832,10 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
     noteSwitch(chat);
     return;
   }
-  if (SC.key && V.all.length) $('older').hidden = Math.min(...V.all.map(it => acpNum(it.i)).filter(n => n >= 0), Infinity) <= 0;
+  const nativeHistory = currentApp === 'cursor' ? typeof chat.earlier === 'boolean'
+    : currentApp === 'devin' && Number.isFinite(chat.historyBefore);
+  if (SC.key && V.all.length && !nativeHistory)
+    $('older').hidden = Math.min(...V.all.map(it => acpNum(it.i)).filter(n => n >= 0), Infinity) <= 0;
   $('older').hidden ||= historyAtEnd;
   $('cachedMore').hidden = !V.older;
   $('cachedMore').textContent = `↑ 显示更早的本地记录（${V.older} 条）`;
@@ -936,7 +954,7 @@ function renderChat(chat, stale, loading = false, keepReading = true, historyIns
   if (SC.jump && SC.items.has(SC.jump)) { const j = SC.jump; SC.jump = null; scJump(j); }
   completeTurnNavigation();
   applyPendingHistory();
-  if ((!stale || chat.imagePreview) && !loading && windowReady && liveChatSelection === viewSel) {
+  if ((!stale || chat.imagePreview) && !loading && windowReady && selectedConversation.live === viewSel) {
     if (!chat.readonly) rememberConversation();
     connContentReady();
   }
@@ -949,7 +967,12 @@ function showTasks() {
   if (!latestTasks) return closeSheet();
   openSheet('tasks', `<h3>${I18N.tr('任务')} ${latestTasks.done}/${latestTasks.total}</h3><div class="sheetTasks">${tasksHtml(latestTasks)}</div>`);
 }
-itemsEl.addEventListener('click', e => { const b = e.target.closest('[data-codex-agent]'); if (b) send({ t: 'openAgent', id: b.dataset.codexAgent }); });
+itemsEl.addEventListener('click', e => {
+  const agent = e.target.closest('[data-codex-agent]')?.dataset.codexAgent;
+  if (!agent) return;
+  const [, windowId] = viewSel.split('|');
+  send({ t: 'openAgent', id: currentApp === 'cursor' ? agent : `thread:${windowId}:${agent}` });
+});
 $('taskChip').onclick = () => showTasks();
 itemsEl.addEventListener('toggle', e => { const id = e.target.dataset.task; if (id) e.target.open ? taskOpen.add(id) : taskOpen.delete(id); }, true);
 $('qnBar').addEventListener('click', e => {
@@ -983,6 +1006,12 @@ function clearQuestionDraft(request, scope = questionScope()) {
 function syncQuestionDrafts(requests) {
   const scope = questionScope(), active = new Set(requests);
   for (const id of questionDraftRequests.get(scope) || []) if (!active.has(id)) clearQuestionDraft(id, scope);
+  for (const [requestId, pending] of questionSubmissions) {
+    const id = pending.message.id || pending.message.nativeQuestionId;
+    if (pending.unknown && id && pending.scope === scope && !active.has(id)) questionSubmissions.delete(requestId);
+  }
+  for (const [requestId, pending] of openCodeQuestionSubmissions)
+    if (pending.unknown && pending.scope === scope && !active.has(pending.id)) openCodeQuestionSubmissions.delete(requestId);
   questionDraftRequests.set(scope, active);
 }
 const devinQuestionId = qs => JSON.stringify(['devin', qs.textKey || '', qs.list[0]?.text || '', qs.pager?.cur ?? 0]);
@@ -996,12 +1025,26 @@ function questionBusy() {
 function sendQuestion(message) {
   if (qnPending) return;
   if (!ws || ws.readyState !== 1 || !authed || !windowReady) { status('未连接', false); return; }
+  if (message.t === 'question' && currentApp === 'cursor') {
+    if (!qnState?.id) return status('原生问题已更新，请重新查看', false);
+    const question = qnState.list[message.qi];
+    const option = question?.options[message.oi];
+    message = { ...message, nativeQuestionId: qnState.id, questionId: question?.id,
+      optionId: option?.free ? '__freeform_other__' : option?.id };
+  }
   const requestId = [...crypto.getRandomValues(new Uint32Array(4))].join('-');
-  qnPending = { requestId, sel: viewSel, scope: questionScope(), message };
+  const answerKey = message.id ? [currentComputer()?.id || '', viewSel, 'chat', message.id].join('|') : '';
+  qnPending = { requestId, scope: questionScope(), answerKey, message };
   questionSubmissions.set(requestId, qnPending);
   questionBusy();
   status('正在提交回答…');
-  send({ ...message, requestId });
+  const action = { ...message, requestId };
+  try {
+    if (send(action)) return;
+  } catch {
+    desktopOperations.remove(action.operationId);
+  }
+  finishQuestion({ requestId, ok: false, error: '连接已断开，回答未发送' });
 }
 function setQuestionCompose(id) {
   if (questionCompose?.id === id && questionCompose.sel === viewSel || !questionCompose && !id) return;
@@ -1022,33 +1065,35 @@ function submitQuestionCompose() {
 function finishQuestion(m) {
   const pending = questionSubmissions.get(m.requestId);
   if (!pending) return;
-  questionSubmissions.delete(m.requestId);
-  if (qnPending === pending) qnPending = null;
-  if (m.ok && pending.message.id) clearQuestionDraft(pending.message.id, pending.scope);
-  if (m.ok && pending.message.qkey) qnDrafts.delete(pending.message.qkey);
-  if (pending.sel !== viewSel || pending.scope !== questionScope()) return;
-  const request = qnState?.requests?.find(r => r.id === pending.message.id);
-  if (pending.message.id && !request) {
-    qnSig = '';
-    renderQuestions(qnState);
-    finishPending(['正在提交回答…']);
+  if (m.unknown && (pending.message.id || pending.message.nativeQuestionId) && pending.message.part !== 'option') {
+    pending.unknown = true;
+    if (qnPending === pending) status(m.error || '回答结果未确认，请核对原生问题', false);
     return;
   }
-  if (m.ok && request) {
+  questionSubmissions.delete(m.requestId);
+  if (qnPending === pending) qnPending = null;
+  const submitted = m.ok && !m.advanced && !m.selectionOnly;
+  if (submitted && pending.message.id) clearQuestionDraft(pending.message.id, pending.scope);
+  if (submitted && pending.message.qkey) qnDrafts.delete(pending.message.qkey);
+  if (pending.scope !== questionScope()) {
+    if (submitted && pending.answerKey) { drafts.delete(pending.answerKey); draftMentions.delete(pending.answerKey); }
+    return;
+  }
+  const request = qnState?.requests?.find(r => r.id === pending.message.id);
+  if (submitted && pending.message.id) {
     const answerKey = [currentComputer()?.id || '', viewSel, 'chat', pending.message.id].join('|');
-    drafts.delete(answerKey); draftMentions.delete(answerKey);
-    if (pending.message.id.startsWith('async:') && (pending.message.advance || pending.message.n >= request.buttons.length - 2)) {
+    if (request && pending.message.id.startsWith('async:') && (pending.message.advance || pending.message.n >= request.buttons.length - 2)) {
       qnState = { ...qnState, requests: qnState.requests.filter(r => r.id !== pending.message.id) };
     }
     if (questionCompose?.id === pending.message.id) {
       if (mode === 'chat') text.value = '';
       setQuestionCompose(null);
     }
+    for (const key of new Set([pending.answerKey, answerKey])) { drafts.delete(key); draftMentions.delete(key); }
   }
-  if (m.ok && pending.message.qkey) qnDrafts.delete(pending.message.qkey);
   qnSig = '';
   renderQuestions(qnState);
-  status(m.ok ? '已提交' : '回答提交失败', m.ok);
+  if (!qnPending) status(m.ok ? m.selectionOnly ? '选项已更新' : m.advanced ? '已进入下一题' : '已提交' : m.error || '回答提交失败', m.ok);
 }
 function renderQuestions(qs) {
   const bar = $('qnBar');
@@ -1057,15 +1102,23 @@ function renderQuestions(qs) {
     : (value?.list || []).map(q => JSON.stringify([!!value.devin, value.pager?.cur, q.text]));
   const known = new Set(keys(qnState));
   const open = qnView !== viewSel || keys(qs).some(key => !known.has(key)) || bar.querySelector('.qnCard')?.open !== false;
-  if (qnView !== viewSel) { qnView = viewSel; qnSig = ''; qnPending = [...questionSubmissions.values()].find(pending => pending.scope === questionScope()) || null; }
-  if (qnPending && (qnPending.message.id ? !qs?.requests?.some(r => r.id === qnPending.message.id) : !qs?.list?.length)) {
-    qnPending = null;
-    finishPending(['正在提交回答…']);
-    questionBusy();
+  if (qnView !== viewSel) { qnView = viewSel; qnSig = ''; }
+  const scope = questionScope();
+  const pending = [...questionSubmissions.values()].find(row => {
+    if (row.scope !== scope) return false;
+    if (row.message.id) return qs?.requests?.some(request => request.id === row.message.id);
+    if (row.message.nativeQuestionId) return qs?.id === row.message.nativeQuestionId;
+    return !!qs?.list?.length;
+  }) || null;
+  if (pending !== qnPending) {
+    qnPending = pending;
+    qnSig = '';
+    if (!pending) finishPending(['正在提交回答…']);
   }
   qnState = qs;
-  if (!chatStale && !navigationPending) syncQuestionDrafts([
+  if (!chatStale && !selectedConversation.navigation) syncQuestionDrafts([
     ...(qs?.requests || []).map(request => request.id),
+    ...(qs?.id ? [qs.id] : []),
     ...(qs?.devin && qs.list?.length ? [devinQuestionId(qs)] : []),
     ...(lastChat?.items || []).filter(item => item.k === 'opencodeQuestion').map(item => item.requestID),
   ]);
@@ -1103,7 +1156,8 @@ function renderQuestions(qs) {
           submit.disabled = !el.value.trim();
         }
       };
-      el.onchange = () => { if (qs.src !== 'devin' && !el.dataset.request.startsWith('async:')) send({ t: 'codexRequest', id: el.dataset.request, field: Number(el.dataset.field), value: questionFieldValue(el) }); };
+      if (qs.src !== 'devin' && !el.dataset.request.startsWith('async:') && !qs.requests.find(r => r.id === el.dataset.request).submitOnly)
+        el.onchange = () => send({ t: 'codexRequest', id: el.dataset.request, field: Number(el.dataset.field), value: questionFieldValue(el) });
       if (qnDrafts.has(key)) el.oninput();
       if (key === focusKey && !qnPending) {
         if (el.classList.contains('qnChoices')) el.querySelector(`input[value="${CSS.escape(focused.value)}"]`)?.focus();
@@ -1191,6 +1245,7 @@ $('qnBar').addEventListener('keydown', e => {
 const ICONS = {
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
   enter: '<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
   trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
@@ -1207,7 +1262,7 @@ function toggleChangeNotice() {
 }
 function queuedMessages(queued = chatStale ? [] : lastChat?.queued || [], qCount = chatStale ? 0 : lastChat?.queuedCount) {
   const devin = currentApp === 'devin';
-  const pending = pendingEchoes.filter(p => p.kind === 'queue' && p.sel === viewSel && !p.represented);
+  const pending = pendingEchoes.filter(p => p.kind === 'queue' && echoInSelection(p) && !p.represented);
   const nativeCount = Math.max(queued.length, devin ? qCount || 0 : 0);
   const count = queued.length ? nativeCount + pending.length : Math.max(nativeCount, pending.length);
   return { count, pending, queued, devin };
@@ -1216,7 +1271,9 @@ function queuedMessagesHtml({ count, pending, queued, devin }) {
   return pending.map(p => `<div class="q pending"><span class="qt">${esc(p.text)}</span><span class="sub">${I18N.tr(p.syncing ? '正在同步…' : p.confirmed ? '已排队' : p.unknown ? '发送结果待确认' : '发送中…')}</span></div>`).join('')
     + queued.map(q => `<div class="q"><span class="qt">${esc(q.t || '(空)')}</span>`
       + (supportsCapability('queueEdit') ? ibtn('edit', devin ? '从队列取出，放回输入框' : '修改', `data-q="${esc(q.id)}" data-a="edit"`) : '')
-      + ibtn('enter', '打断当前这一轮，立刻发送', `data-q="${esc(q.id)}" data-a="send"`)
+      + ibtn('enter', devin ? (q.sendDisabled ? '当前原生队列无法立即发送' : '从原生队列立即发送') : '打断当前这一轮，立刻发送',
+        `data-q="${esc(q.id)}" data-a="send"${devin && q.sendDisabled ? ' disabled' : ''}`)
+      + (q.steerRun ? ibtn('plus', I18N.tr('立即追加'), `data-q="${esc(q.id)}" data-a="steer" data-run="${esc(q.steerRun)}"`) : '')
       + ibtn('x', '删除', `data-q="${esc(q.id)}" data-a="remove"`, 'del') + '</div>').join('')
     + (count && devin && !queued.length ? `<div class="q"><span class="qt">内容读不到，只显示数量</span></div>` : '');
 }
@@ -1258,21 +1315,22 @@ function renderQueue(busy, queued, subs = [], readonly = false, changed = 0, qCo
 }
 
 let queueEditRequest = null;
-function sendQueueAction(id, action, text, requestId) {
-  const echoes = pendingEchoes.filter(p => p.sel === viewSel && (action === 'clear'
+function sendQueueAction(id, action, text, requestId, runId) {
+  const echoes = pendingEchoes.filter(p => echoInSelection(p) && (action === 'clear'
     ? p.kind === 'queue' || p.represented : p.represented && p.queueId === id)).map(p => p.requestId);
-  return send({ t: 'queue', id, action, text, requestId, echoes });
+  return send({ t: 'queue', id, action, text, requestId, echoes, ...(runId && { runId }) });
 }
 function editQueued(id) {
   const q = (lastChat?.queued || []).find(x => x.id === id);
   if (!q) return status('这条排队消息已经不在了', false);
   if (currentApp === 'devin') { status('正在取出…'); return sendQueueAction(id, 'edit'); }
-  const edit = queueEditRequest = { id, sel: viewSel, requestId: crypto.randomUUID(), action: 'read' };
+  const edit = queueEditRequest = { id, sel: viewSel, computer: currentComputer()?.id || '', requestId: crypto.randomUUID(), action: 'read' };
   openSheet('queueEdit', `<h3>修改排队消息</h3>
     <textarea id="qEdit" disabled style="width:100%;box-sizing:border-box;min-height:120px;max-height:50dvh;margin-bottom:10px"></textarea>
     <div id="qError" role="status">正在读取完整内容…</div>
     <button class="opt" id="qSave" disabled style="justify-content:center;background:var(--accent);border-color:var(--accent-b);color:#fff;font-weight:600">保存（仍在排队）</button>`);
   $('qSave').onclick = () => {
+    if (edit.computer !== (currentComputer()?.id || '') || edit.sel !== viewSel) return;
     if (edit.action === 'read') {
       edit.requestId = crypto.randomUUID(); $('qSave').disabled = true;
       $('qError').textContent = '正在读取完整内容…';
@@ -1288,9 +1346,10 @@ function editQueued(id) {
   };
   if (!sendQueueAction(id, 'read', undefined, edit.requestId)) receiveQueueEdit({ ...edit, ok: false, error: '连接已断开，请重试' });
 }
-function receiveQueueEdit(m) {
+function receiveQueueEdit(m, computer = currentComputer()?.id || '') {
   const edit = queueEditRequest;
-  if (!edit || sheetKind !== 'queueEdit' || edit.sel !== viewSel || m.sel !== edit.sel || m.requestId !== edit.requestId) return;
+  if (!edit || edit.computer !== computer || computer !== (currentComputer()?.id || '')
+      || sheetKind !== 'queueEdit' || edit.sel !== viewSel || m.sel !== edit.sel || m.requestId !== edit.requestId) return;
   if (!m.ok) {
     $('qError').textContent = m.error || '操作未完成，内容已保留';
     $('qSave').disabled = false;
@@ -1304,10 +1363,19 @@ function receiveQueueEdit(m) {
   } else { queueEditRequest = null; closeSheet(); queueDraftSync(); }
 }
 
-$('changeNotice').onclick = e => {
-  const b = e.target.closest('button');
-  if (!b) return;
-  if ('changes' in b.dataset) { status('读取改动的文件…'); return send({ t: 'changes' }); }
+function requestSessionChanges() {
+  status('读取改动的文件…');
+  return send({ t: 'changes' });
+}
+$('changeNotice').onclick = e => { if (e.target.closest('[data-changes]')) requestSessionChanges(); };
+$('sessionQuick').onclick = e => {
+  switch (e.target.closest('[data-session-tool]')?.dataset.sessionTool) {
+    case 'model': return $('pickModel').click();
+    case 'permission': return ($('pickPerm').hidden ? $('pickMode') : $('pickPerm')).click();
+    case 'files': return $('pickEditor').click();
+    case 'diff': return requestSessionChanges();
+    case 'screen': return setMode('screen');
+  }
 };
 $('queueBar').onclick = async e => {
   const b = e.target.closest('button');
@@ -1328,8 +1396,20 @@ $('queueBar').onclick = async e => {
     status('正在清空排队消息…');
     return;
   }
-  if (b.dataset.a === 'send' && !await ask('立即发送这条消息？\nAgent 当前这一轮会被打断。', '立即发送', true)) return;
+  if (b.dataset.a === 'send' && currentApp === 'devin' && !devinActionState('queueNow')?.available)
+    return status(devinActionState('queueNow')?.reason || '当前原生队列未提供立即发送', false);
+  if (b.dataset.a === 'send' && !await ask(currentApp === 'devin'
+    ? '立即从原生队列发送这条消息？' : '立即发送这条消息？\nAgent 当前这一轮会被打断。', '立即发送', true)) return;
   if (b.dataset.a === 'remove' && !await ask('删除这条排队消息？', '删除', true)) return;
+  if (b.dataset.a === 'steer' || b.dataset.a === 'send' && currentApp === 'cursor') {
+    if (sendQueueAction(b.dataset.q, b.dataset.a, undefined, crypto.randomUUID(), b.dataset.run)) status('正在发送…');
+    return;
+  }
+  if (currentApp === 'devin' && ['send', 'remove'].includes(b.dataset.a)) {
+    if (sendQueueAction(b.dataset.q, b.dataset.a, undefined, crypto.randomUUID()))
+      status(b.dataset.a === 'send' ? '正在发送…' : '正在删除队列消息…');
+    return;
+  }
   sendQueueAction(b.dataset.q, b.dataset.a);
   status(b.dataset.a === 'send' ? '已立即发送这条排队消息' : '已删除这条排队消息');
 };
@@ -1389,6 +1469,7 @@ function conversationTurns() {
   const rows = [...(SC.key ? SC.items.values() : lastChat?.items || [])].filter(it => it.k === 'human');
   return currentApp === 'codex' ? rows : rows.sort((a, b) => (a.order ?? acpNum(a.i)) - (b.order ?? acpNum(b.i)));
 }
+const turnHighlightTimers = new WeakMap();
 function jumpToTurn(id) {
   stopChatMotion(() => {
     const target = itemsEl.querySelector(`[data-i="${CSS.escape(String(id))}"]`);
@@ -1411,8 +1492,12 @@ function jumpToTurn(id) {
   if (!el) { setScrollMode('freeScroll'); return; }
   historyArmed = false;
   turnNavCursor = { id, sel: viewSel, thread: lastChat.thread };
+  clearTimeout(turnHighlightTimers.get(el));
   el.classList.add('turnHighlight');
-  setTimeout(() => el.classList.remove('turnHighlight'), 1800);
+  turnHighlightTimers.set(el, setTimeout(() => {
+    el.classList.remove('turnHighlight');
+    turnHighlightTimers.delete(el);
+  }, 1800));
   updateToBottom();
   showTurnNav();
 }
@@ -1577,7 +1662,8 @@ function requestOlderRemote() {
     const orders = lastChat.items.map(it => it.order).filter(Number.isFinite);
     Object.assign(paging, { before: historyCursor ?? (orders.length ? Math.min(...orders) : null),
       known: SC.key ? [...SC.items.keys()] : lastChat.items.map(it => it.i), details: executionRecordsShown() });
-  } else if (currentApp === 'cursor' || currentApp === 'devin') paging.before = lastChat.items[0]?.i || null;
+  } else if (currentApp === 'cursor') paging.before = historyCursor ?? lastChat.items[0]?.i ?? null;
+  else if (currentApp === 'devin') paging.before = historyCursor !== null ? `acp${historyCursor}` : lastChat.items[0]?.i || null;
   if (send({ t: 'scrollChat', dy: -900, automatic: true, history: true, requestId: historyRequest.id, ...paging }) === false) {
     historyExpanded = historyRequest.expanded;
     clearHistoryRequest();
@@ -1620,7 +1706,7 @@ function applyPendingHistory() {
   else {
     const known = new Set(chat.items.map(it => it.i));
     SC.show += page.items.filter(it => !known.has(it.i)).length;
-    if (Number.isFinite(page.before)) historyCursor = page.before;
+    if (currentApp === 'cursor' ? typeof page.before === 'string' : Number.isFinite(page.before)) historyCursor = page.before;
     const rows = [...new Map([...page.items, ...chat.items].map(it => [it.i, it])).values()];
     const order = it => Number.isFinite(it.order) ? it.order : Number(/^acp(\d+)/.exec(it.i)?.[1] || 0);
     rows.sort((a, b) => order(a) - order(b));
@@ -1726,7 +1812,8 @@ list.addEventListener('scroll', () => {
     return;
   }
   if (!restoringChatScroll && turnNavUser) showTurnNav();
-  if (!restoringChatScroll && (chatUserScroll || bottomScrollIntent) && scrollMode !== 'programmatic' && !atBottom() && chatScrollTop() < lastScrollTop) {
+  if (!restoringChatScroll && (chatUserScroll || bottomScrollIntent || (currentApp === 'devin' && isFollowingBottom()))
+      && scrollMode !== 'programmatic' && !atBottom() && chatScrollTop() < lastScrollTop) {
     setScrollMode('freeScroll');
     bottomScrollIntent = null;
   }
@@ -1784,6 +1871,13 @@ function jumpToLatest() {
   }
 }
 $('toBottom').onclick = jumpToLatest;
+$('toBottom').addEventListener('touchend', e => {
+  // A tap during inertial scrolling may deliver touchend without a click.
+  const touch = e.changedTouches[0];
+  if (!touch || !e.currentTarget.contains(document.elementFromPoint(touch.clientX, touch.clientY))) return;
+  e.preventDefault();
+  jumpToLatest();
+}, { passive: false });
 $('older').onclick = () => loadOlderMessages();
 
 // LaTeX in text typed by the user ($..$, $..$, \\(..\\), \\[..\\]): turned into .math placeholders for KaTeX.
@@ -1878,19 +1972,20 @@ function forTerminalPaste(text) {
   return text.replace(/\n/g, '\r\n');
 }
 const chatImageUrls = new Map();
-function loadChatImages(root) {
+function loadChatImages(root, owner) {
   return Promise.all([...root.querySelectorAll('[data-chat-image], .sentImage img')].map(img => {
     const id = img.dataset.chatImage;
     if (!id) return img.decode().catch(() => {});
-    const key = `${currentComputer()?.id}|${id}`;
-    if (!chatImageUrls.has(key)) chatImageUrls.set(key, api('/api/chat-image/' + id).then(async response => {
+    const key = `${(owner || currentComputer())?.id}|${id}`;
+    if (!chatImageUrls.has(key)) chatImageUrls.set(key, api('/api/chat-image/' + id, owner ? { computer: owner } : {}).then(async response => {
       if (!response.ok) throw new Error('图片读取失败');
       return URL.createObjectURL(await response.blob());
     }));
     return chatImageUrls.get(key).then(async url => {
       img.src = url;
-      img.parentElement.href = url;
-      addImageCopyButtons(img.parentElement);
+      const anchor = img.closest('a');
+      if (anchor && !anchor.hasAttribute('href')) anchor.href = url;
+      if (img.parentElement) addImageCopyButtons(img.parentElement);
       await img.decode();
     }).catch(error => { img.alt = error.message; chatImageUrls.delete(key); });
   }));
@@ -1956,11 +2051,11 @@ async function copyText(text, btn, terminal = true) {
 document.addEventListener('click', async e => {
   const imageCopy = e.target.closest('[data-copy-image]');
   if (imageCopy) { e.preventDefault(); await copyGeneratedImage(imageCopy.closest('.generatedImage').querySelector('img'), imageCopy); return; }
-  const sentImage = e.target.closest('#items .sentImage');
-  if (sentImage) {
+  const preview = e.target.closest('[data-chat-image-preview], #items .sentImage');
+  if (preview) {
     e.preventDefault();
-    const img = sentImage.querySelector('img');
-    if (img.complete && img.naturalWidth) openChatImage(img.currentSrc || img.src);
+    const img = preview.matches('img') ? preview : preview.querySelector('img');
+    if (img.complete && img.naturalWidth) openChatImage(img.currentSrc || img.src, img.dataset.chatImage);
     return;
   }
   const copyBtn = e.target.closest('.copy');
@@ -1972,6 +2067,8 @@ document.addEventListener('click', async e => {
     return;
   }
   const b = e.target.closest('button[data-item]');
+  const fusionFile = !b && e.target.closest('[data-fusion-dialogue] [data-file]');
+  if (fusionFile) return openFusionDialogueFile(fusionFile);
   const f = !b && e.target.closest('#items [data-file]');
   if (f) return openFile(f.dataset.file);
   if (!b) return;
@@ -1981,13 +2078,19 @@ document.addEventListener('click', async e => {
   }
   if (currentApp === 'codex' && /^(View changes|View changed files|View file changes)$/i.test(b.dataset.actionLabel || '')) {
     status('读取改动的文件…');
-    send({ t: 'changes' });
+    send(b.dataset.actionId === 'view-changes' ? { t: 'changes', turnId: b.dataset.item, sel: viewSel } : { t: 'changes' });
     return;
   }
   if (RISKY.test(b.textContent.trim()) && !await ask(`确定要点「${b.textContent.trim()}」吗？`, b.textContent.trim())) return;
   b.closest('.btns')?.querySelectorAll('button').forEach(button => { button.disabled = true; });
   send({ t: 'click', item: b.dataset.item, n: Number(b.dataset.n), actionId: b.dataset.actionId, label: b.dataset.actionLabel, sel: viewSel });
-  status('已点击：' + b.textContent);
+  if (currentApp === 'opencode' && b.dataset.item.startsWith('permission:')) status('正在提交审批…');
+  else status('已点击：' + b.textContent);
+});
+document.addEventListener('keydown', e => {
+  if (!['Enter', ' '].includes(e.key) || !e.target.matches?.('[data-chat-image-preview]')) return;
+  e.preventDefault();
+  e.target.click();
 });
 
 $('pickMode').onclick = () => requestMenu('mode', '读取模式列表…');
@@ -2068,6 +2171,52 @@ async function openCodexFilePicker(token, input = composerInput()) {
   };
   await browse('');
 }
+let codexGoalPanel = null, codexGoalRequest = 0;
+const CODEX_GOAL_STATUS = { active: '进行中', paused: '已暂停', blocked: '受阻', usageLimited: '额度受限', budgetLimited: '预算已用完', complete: '已完成' };
+
+function requestCodexGoal(action, objective = '') {
+  const panel = codexGoalPanel;
+  if (!panel || panel.sel !== viewSel || currentApp !== 'codex') return;
+  panel.requestId = ++codexGoalRequest;
+  for (const button of $('sheet').querySelectorAll('[data-goal-action]')) button.disabled = true;
+  const feedback = $('codexGoalFeedback');
+  if (feedback) feedback.textContent = '正在读取 Codex…';
+  if (send({ t: 'codexGoal', action, objective, expected: panel.version, requestId: panel.requestId, sel: panel.sel }) === false)
+    renderCodexGoal({ error: '尚未连接 Codex' });
+}
+
+function openCodexGoal(objective) {
+  codexGoalPanel = { sel: viewSel, objective };
+  openSheet('codex-goal', '<h3>Goal · 目标</h3><p id="codexGoalFeedback" class="hint" role="status">正在读取 Codex…</p>');
+  requestCodexGoal('read');
+}
+
+function receiveCodexGoal(message) {
+  const panel = codexGoalPanel;
+  if (sheetKind !== 'codex-goal' || !panel || message.requestId !== panel.requestId || message.sel !== panel.sel || panel.sel !== viewSel) return;
+  if (!message.error) {
+    panel.goal = message.goal;
+    panel.version = message.version;
+    if (message.action !== 'read') panel.objective = undefined;
+  }
+  renderCodexGoal(message);
+}
+
+function renderCodexGoal(message) {
+  const panel = codexGoalPanel, goal = panel.goal;
+  const objective = message.error && $('codexGoalObjective') ? $('codexGoalObjective').value : panel.objective ?? goal?.objective ?? '';
+  const canResume = goal && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal.status);
+  openSheet('codex-goal', `<h3>Goal · 目标</h3><p id="codexGoalFeedback" class="hint" role="status">${esc(message.error || (goal ? CODEX_GOAL_STATUS[goal.status] || goal.status : '当前会话没有目标'))}</p>
+    ${panel.version === undefined ? '' : `<form id="codexGoalForm"><label for="codexGoalObjective">目标</label><textarea id="codexGoalObjective" rows="4" maxlength="4000" required style="box-sizing:border-box;width:100%" placeholder="描述要达到的结果">${esc(objective)}</textarea>
+    <div class="askBtns"><button data-goal-action="set" type="submit">${goal ? '保存目标' : '开始目标'}</button></div></form>`}
+    <div class="askBtns">${goal?.status === 'active' ? '<button type="button" data-goal-action="pause">暂停</button>' : ''}
+    ${canResume ? '<button type="button" data-goal-action="resume">恢复</button>' : ''}${goal ? '<button type="button" data-goal-action="clear">清除目标</button>' : ''}
+    <button type="button" data-goal-action="read">刷新</button></div>`);
+  if ($('codexGoalForm')) $('codexGoalForm').onsubmit = event => { event.preventDefault(); requestCodexGoal('set', $('codexGoalObjective').value); };
+  for (const button of $('sheet').querySelectorAll('[data-goal-action]:not([data-goal-action="set"])'))
+    button.onclick = () => requestCodexGoal(button.dataset.goalAction);
+}
+
 function openComposerAdd(input = text) {
   if (currentApp === 'fusion') return showFusionTasks(lastChat?.fusionRun);
   const c = (input === text ? lastChat : chatBySel.get(chatCacheKey(viewSel)))?.codex;
@@ -2079,7 +2228,7 @@ function openComposerAdd(input = text) {
     $('sheet').querySelectorAll('[data-control]').forEach(b => b.onclick = () => { closeSheet(); $(b.dataset.control).click(); });
     return;
   }
-  const rows = [['new', '新建会话'], ['plan', `Plan：${c.plan ? '开' : '关'}`], ['skills', 'Skill · 技能'], ...(supportsCapability('fileReferences') ? [['local-files', '添加电脑端文件'], ['files', '引用文件']] : []), ['commands', '扩展与命令']];
+  const rows = [['new', '新建会话'], ['plan', `Plan：${c.plan ? '开' : '关'}`], ['goal', c.goal ? `Goal · ${CODEX_GOAL_STATUS[c.goal] || c.goal}` : 'Goal · 目标'], ['skills', 'Skill · 技能'], ...(supportsCapability('fileReferences') ? [['local-files', '添加电脑端文件'], ['files', '引用文件']] : []), ['commands', '扩展与命令']];
   if (c.ide) rows.push(['ide', `IDE 上下文：${c.ide.on ? '开' : '关'}`]);
   if (c.run) rows.push(['run', `执行位置：${c.run}`]);
   if (c.actions) rows.push(['chat', '会话操作']);
@@ -2089,6 +2238,7 @@ function openComposerAdd(input = text) {
     const key = b.dataset.add;
     if (key === 'new') return $('newChat').click();
     if (key === 'plan') return send({ t: 'codexPlan' });
+    if (key === 'goal') return openCodexGoal();
     if (key === 'ide') return send({ t: 'codexIde' });
     if (key === 'run') return send({ t: 'codexRun' });
     if (key === 'chat') return send({ t: 'codexChat' });

@@ -176,7 +176,7 @@ async function disableNotify() {
 
 function noticeTarget(raw) {
   if (!raw) return null;
-  let win = String(raw), computer = '', windowId = '', threadId = '', project, background = false;
+  let win = String(raw), computer = '', windowId = '', threadId = '', project, background = false, phoneConversation = false;
   if (win.startsWith('{')) {
     try {
       const o = JSON.parse(win);
@@ -186,9 +186,11 @@ function noticeTarget(raw) {
       threadId = o.threadId || '';
       project = o.project;
       background = o.background === true;
+      phoneConversation = o.phoneConversation === true;
     } catch { return null; }
   }
-  return win ? { computer, win, windowId, threadId, ...(project ? { project } : {}), ...(background ? { background } : {}) } : null;
+  return win ? { computer, win, windowId, threadId, ...(project ? { project } : {}), ...(background ? { background } : {}),
+    ...(phoneConversation ? { phoneConversation } : {}) } : null;
 }
 function rememberNotice(raw) {
   const n = noticeTarget(raw);
@@ -207,11 +209,15 @@ function sameWinTarget(a, b) {
     && (a.project?.root || '') === (b.project?.root || '') && (a.project?.host || '') === (b.project?.host || '');
 }
 function winTargetPending(target) {
-  return authed && ws?.readyState === 1 && navigationPending?.generation === connGen && sameWinTarget(navigationPending.target, target);
+  return authed && ws?.readyState === 1 && selectedConversation.navigation?.generation === connGen && sameWinTarget(selectedConversation.navigation.target, target);
 }
 function openWin(id) {
   const parsed = noticeTarget(id);
   const target = parsed && { ...parsed, computer: parsed.computer || currentComputer()?.id || '' };
+  if (target?.phoneConversation) {
+    closeSheet();
+    if (mode !== 'chat') setMode('chat', false);
+  }
   const reuse = mode === 'chat' && currentApp === 'codex' && target && !target.project
     && winTargetReady({ ...target, threadId: undefined });
   const before = currentComputer()?.id;
@@ -234,7 +240,7 @@ window.openWin = openWin;
 let winBinding = null;
 function winTargetReady(target) {
   const current = currentComputer();
-  return authed && windowReady && !navigationPending && current?.id === target.computer
+  return authed && windowReady && !selectedConversation.navigation && current?.id === target.computer
     && current.windowId === target.windowId && (target.threadId === undefined || current.threadId === target.threadId) && currentApp === target.win.split(':')[0];
 }
 function finishWinBinding(error, nextTarget) {
@@ -246,10 +252,11 @@ function finishWinBinding(error, nextTarget) {
     binding.reject(error);
     return;
   }
-  if (!authed || !windowReady || navigationPending || currentComputer()?.id !== binding.target.computer) return;
+  if (!authed || !windowReady || selectedConversation.navigation || currentComputer()?.id !== binding.target.computer) return;
   const current = currentComputer();
-  if (currentApp === 'codex' && binding.target.win === 'codex' && binding.target.threadId
-      && current.threadId === binding.target.threadId) binding.target = { ...binding.target, windowId: current.windowId };
+  // A verified native thread can move to a different window when the relay opens its project.
+  if (binding.target.threadId && current.threadId === binding.target.threadId && current.windowId
+      && currentApp === binding.target.win.split(':')[0]) binding.target = { ...binding.target, windowId: current.windowId };
   if (!winTargetReady(binding.target)) {
     return openWin(JSON.stringify({ ...binding.target, background: true }));
   }
@@ -296,11 +303,17 @@ window.addEventListener('pagehide', suspendComputerConnections);
 
 async function runAgentMenuAction(id, action, extra, target, entry) {
   if (target) {
+    const pending = !target.fusion && action === 'rename' ? ovToast(`<span>${ovT('正在重命名…')}</span>`, null, true) : null;
+    const feedback = (message, ok = true) => {
+      if (pending) ovToast(`<span>${esc(I18N.tr(message))}</span>`);
+      else status(message, ok);
+    };
     try {
       await ovManageSession(target, action, extra);
-      status(action === 'favorite' ? extra.favorite ? '已收藏' : '已取消收藏' : target.fusion
+      feedback(action === 'favorite' ? extra.favorite ? '已收藏' : '已取消收藏' : target.fusion
         ? action === 'rename' ? '已重命名工作台' : action === 'stop' ? '已请求停止工作台' : '已删除工作台' : action === 'rename' ? '已重命名会话' : '已删除／归档会话');
-    } catch (error) { status(error.message, false); }
+    } catch (error) { feedback(error.message, false); }
+    finally { pending?.remove(); }
     return;
   }
   projectEntry = entry;
@@ -336,6 +349,10 @@ $('sheet').addEventListener('click', async e => {
   }
   if (b.dataset.computerProject) {
     const { directory, project } = computerFiles;
+    if (project.choose) {
+      computerFiles = null;
+      return project.choose(b.dataset.computerProject === 'select' ? directory.path : undefined);
+    }
     if (b.dataset.computerProject === 'new') {
       const name = window.prompt(I18N.tr('新项目的文件夹名称'));
       if (!name?.trim()) return;
@@ -346,7 +363,7 @@ $('sheet').addEventListener('click', async e => {
   if (b.dataset.computerLaunch) {
     const entry = ovList.find(e => e.id === b.dataset.computerId);
     closeSheet(); status('正在启动 Agent…');
-    return computerSockets.get(entry.c.key).send({ t: 'launchAgents', apps: [b.dataset.computerLaunch] });
+    return linkForComputerKey(entry.c.key).send({ t: 'launchAgents', apps: [b.dataset.computerLaunch] });
   }
   if (sheetKind === 'agent-actions' && b.dataset.agentAction) {
     const id = b.dataset.agentActionId || '', name = b.dataset.agentActionTitle || '';
@@ -373,7 +390,8 @@ $('sheet').addEventListener('click', async e => {
     if (b.dataset.agentAction === 'rename') {
       const next = window.prompt(target?.fusion ? I18N.tr('新的工作台名称') : '新的会话名称', name);
       if (!next?.trim()) return;
-      closeSheet(); status('正在重命名…');
+      closeSheet();
+      if (!target || target.fusion) status('正在重命名…');
       return runAgentMenuAction(id, 'rename', { name: next.trim().slice(0, 80) }, target, entry);
     }
     if (target?.fusion) {
@@ -402,6 +420,15 @@ $('sheet').addEventListener('click', async e => {
   if ('modelBack' in b.dataset) return requestMenu('model', '读取模型列表…');
   if ('effortOpen' in b.dataset) return requestMenu('effort', '读取思考强度…');
   if ('modelDone' in b.dataset) { closeSheet(); return; }
+  if ('speedOpen' in b.dataset) return requestMenu('fast', '读取速度…');
+  if ('speedId' in b.dataset) {
+    if (b.classList.contains('cur')) return;
+    if (send({ t: 'pickMenu', kind: 'fast', label: b.dataset.label, name: b.dataset.speedId })) {
+      $('sheet').querySelectorAll('[data-speed-id]').forEach(row => { row.disabled = true; });
+      b.setAttribute('aria-busy', 'true');
+    }
+    return;
+  }
   if (b.dataset.fast) {
     if (send({ t: 'pickMenu', kind: 'fast', label: b.dataset.fast, name: b.dataset.fastMenu })) {
       b.disabled = true; b.setAttribute('aria-busy', 'true');
@@ -510,8 +537,10 @@ $('sheet').addEventListener('click', async e => {
   if (b.dataset.settingsNav) { status('正在读取设置…'); return send({ t: 'settings', section: b.dataset.settingsNav }); }
   if (b.dataset.setting) { status('正在修改…'); return send({ t: 'toggleSetting', label: b.dataset.setting }); }
   if (b.dataset.termDel) {
+    const source = SourceRef.current('computer-terminal', false);
     if (!await ask(`删除终端「${b.dataset.termName || ''}」？\n里面正在跑的命令会停掉。`, '删除')) return;
-    closeSheet(); return removeRaTerminal(b.dataset.termDel);
+    if (!source.isCurrent() || mode !== 'terminal') return;
+    closeSheet(); return removeRaTerminal(b.dataset.termDel, source);
   }
   if (b.dataset.fusionPick) { menuSheetKind = 'model'; status('正在修改…'); return send({ t: 'fusionPick', part: b.dataset.fusionPick, value: b.dataset.label }); }
   if (b.dataset.fusion) {
@@ -530,6 +559,10 @@ $('sheet').addEventListener('click', async e => {
       closeSheet();
       return send({ t: 'pickMenu', kind: 'codex-chat', label: 'Rename', name });
     }
+    // Full access requires a deliberate second confirmation before the native RPC.
+    const confirmFullAccess = currentApp === 'codex' && b.dataset.kind === 'permission'
+      && b.dataset.label === 'Full access' && !b.classList.contains('cur');
+    if (confirmFullAccess && !await ask('确定把所选 Codex 会话切换为「完全访问」？\n这允许访问网络与本机文件，并取消常规工具审批。正在生成的轮次只有审批审核方式可能立即更新，完整沙箱策略从下一轮生效。', '确认完全访问')) return;
     // Bypass Permissions lets the Agent run every tool call (commands, edits, deletes) without asking.
     if (b.dataset.kind === 'mode' && b.dataset.label === 'Bypass Permissions' && !b.classList.contains('cur')
       && !await ask('切到「Bypass Permissions」？\nAgent 之后的所有操作（运行命令、改文件、删文件）都会自动批准，不再询问你。', '切换')) return;
@@ -540,6 +573,7 @@ $('sheet').addEventListener('click', async e => {
     }
     if (!['codex-run', 'codex-chat', 'model', 'effort'].includes(b.dataset.kind)) beginSwitch(b.dataset.kind);
     return send({ t: 'pickMenu', kind: b.dataset.kind, label: b.dataset.label,
+      ...(confirmFullAccess ? { confirmFullAccess: true } : {}),
       ...(currentApp === 'codex' && b.dataset.kind === 'model' ? { name: b.dataset.modelId } : {}) });
   }
   if (b.dataset.chopen) { const diff = changeFiles.find(f => f.name === b.dataset.chopen)?.diff || ''; closeSheet(); return openFile(b.dataset.chopen, diff, true); }
@@ -602,7 +636,7 @@ $('sheet').addEventListener('click', async e => {
   else if (act === 'transfer') return openTransfer();
   else if (act === 'model') return requestMenu('model', '读取模型列表…');
   else if (act === 'mode') return requestMenu('mode', '读取模式列表…');
-  else if (act === 'permission') return requestMenu(lastChat?.permission ? 'permission' : 'mode', '读取权限…');
+  else if (act === 'permission') return requestMenu(currentApp === 'devin' && !lastChat?.permission ? 'mode' : 'permission', '读取权限…');
   else if (act === 'agentsRefresh') return openAgentList(true);
   else if (act === 'projects') return openProjectPicker();
   else if (act === 'projectNewChat') { if (projectEntry?.source === 'computer') ovShowConversation(); closeSheet(); status('正在新建对话…'); return send({ t: 'newProjectChat' }); }
@@ -649,6 +683,7 @@ $('sheet').addEventListener('click', async e => {
   else if (act === 'computers') showComputers();
   else if (act === 'addComputer') addComputer();
   else if (act === 'devices') showDevices();
+  else if (act === 'hubSettings') showHubSettings();
   else if (b.dataset.remove) return removePairedDevices([b.dataset.remove]);
   else if (b.dataset.computerPub != null) {
     const entry = unseenPublished().find(c => c.id === b.dataset.computerPub);
@@ -740,12 +775,14 @@ async function useComputer(i) {
   if (c.discovery && new URL(c.discovery).origin !== location.origin) {
     return openComputerEntry(new URL('./', c.discovery).href, c.id || await computerIdFromKey(c.key));
   }
+  failFileRead('目标已切换，文件读取已中断，请重新打开');
   parkComputerSocket();
+  ws = null;
+  authed = false;
   invalidateChatRender();
   setWindowReady(false);
-  viewSel = liveChatSelection = '';
-  selectionReady = false;
-  navigationPending = null;
+  setViewSelection('');
+  resetSelectionProjection();
   beginChatSelection();
   currentProject = '';
   renderChat(null, false, true);
@@ -778,7 +815,7 @@ function queueLogouts(list) {
   store.set('pending-logouts', JSON.stringify([...q, ...list.map(c => ({ id: c.id || '', key: c.key, token: c.token, discovery: c.discovery || new URL('url.json', location.href).href }))]));
 }
 async function relayOf(c) {
-  const reg = await fetch(c.discovery + '?t=' + Date.now(), { cache: 'no-store', signal: AbortSignal.timeout(8000) }).then(r => r.json());
+  const reg = await fetchDiscovery(c.discovery, AbortSignal.timeout(8000));
   if (reg.self) return new URL(c.discovery).origin;
   if (reg.v === 2 && reg.data) return decryptEntry(c.key, reg);
   const id = c.id || await computerIdFromKey(c.key);
@@ -791,7 +828,7 @@ async function flushLogouts() {
     let done = false;
     try {
       const r = await fetch(await relayOf(p) + '/api/logout', { method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(8000),
-        headers: { 'content-type': 'application/json', ...await entryHeaders(p, 'POST', '/api/logout') }, body: '{}' });
+        headers: { 'content-type': 'application/json', ...await entryHeaders(p, 'POST', '/api/logout', '{}') }, body: '{}' });
       const body = r.status === 401 ? await r.json().catch(() => ({})) : {};
       // 401 without needTotp: the relay already forgot this device. 403: that relay doesn't accept this page's origin; the relay's own expiry covers it.
       done = r.ok || r.status === 403 || (r.status === 401 && !body.needTotp);

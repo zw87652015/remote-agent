@@ -11,7 +11,7 @@ globalThis.RemoteAgentRules = (() => {
     if (app === 'fusion') return false;
     return message.t === 'send' ? message.submit !== false && mode !== 'terminal'
       : message.t === 'queue' ? message.action !== 'read'
-      : ['stop', 'pickMenu', 'question', 'codexRequest', 'click', 'subagent', 'saveFile', 'sessionManage', 'sessionBatch', 'codexRename', 'codexArchive'].includes(message.t);
+      : ['stop', 'pickMenu', 'question', 'codexRequest', 'opencodeQuestion', 'click', 'subagent', 'saveFile', 'sessionManage', 'sessionBatch', 'codexRename', 'codexArchive'].includes(message.t);
   };
   const parseAgentRef = value => {
     const text = String(value || ''), first = text.indexOf(':');
@@ -56,6 +56,7 @@ globalThis.RemoteAgentRules = (() => {
   };
   const normalizeReceiptText = value => (value || '').replace(/\s+/g, ' ').trim();
   const withoutAttachmentLabels = value => (value || '').replace(/(?:^|\n)\[(?:图片|附件) \d+\](?:\n\[(?:图片|附件) \d+\])*$/, '');
-  return { desktopAction, parseAgentRef, parseSessionRef, isLocalFileReference, codeBlockHtml, notificationTarget, notificationKey,
+  const transferDigestBlockSize = 1024 * 1024;
+  return { desktopAction, parseAgentRef, parseSessionRef, isLocalFileReference, codeBlockHtml, notificationTarget, notificationKey, transferDigestBlockSize,
     titleParts, cleanWindowTitle, parseWindowTitle, normalizeReceiptText, withoutAttachmentLabels, textExtensions, documentExtensions, imageTypes, previewImageTypes, uploadAccept, uploadDocument };
 })();

@@ -21,183 +21,13 @@ function rememberInputHistory(chat) {
   }
   chatInputCache.set(key, [...rows].slice(-10));
 }
-const pendingSends = new Map(), draftVersions = new Map();
-// Optimistic echoes: the sent message/queue row is drawn immediately, then dropped when the real item arrives in a chat update.
-let pendingEchoes = [];
-function echoTextMatches(it, t) {
-  const s = (it.t || '').trim(), x = t.trim();
-  return s === x || s.startsWith(x + '\n\n附加文件（')
-    || RemoteAgentRules.withoutAttachmentLabels(s).trim() === x;
-}
-function pushEcho(requestId, text, kind) {
-  const images = desktopAttachments.map(file => file.preview).filter(Boolean);
-  pendingEchoes.push({ requestId, text, kind, images, at: Date.now(), sel: viewSel });
-  queueChatRender();
-}
+const draftVersions = new Map();
 let inputRevision = 0;
 let draftEpoch = '';
 let draftRevision = 0, draftAckRevision = 0, pendingDesktopDraft = null;
 let activeDraft = '';
-function composerSendMatches(sent, value = text.value) {
-  return sent.computer === (currentComputer()?.id || '')
-    && sent.mode === mode && sent.draft === activeDraft && sent.version === (draftVersions.get(activeDraft) || 0)
-    && sent.text === value && sent.mentions === JSON.stringify(mentionsFor(value))
-    && desktopAttachments.every(file => sent.attachmentIds.includes(file.id));
-}
-function pendingComposerSend(value = text.value) {
-  if (mode !== 'chat' || currentApp === 'fusion' || questionCompose?.sel === viewSel) return;
-  return [...pendingSends.values()].find(sent => composerSendMatches(sent, value));
-}
-function updateComposerSendAvailability() {
-  $('send').disabled = $('sendNow').disabled = !windowReady || !!pendingComposerSend();
-}
 document.addEventListener('composer-state', updateComposerSendAvailability, true);
 updateComposerSendAvailability();
-function sendReceipt(value) {
-  if (pendingComposerSend(value)) return null;
-  const requestId = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
-  if (mode === 'chat') {
-    clearTimeout(draftPushTimer);
-    draftEpoch = requestId;
-  }
-  const targetThread = viewSel.split('|').pop() || '';
-  const candidate = queuedChat?.sel === viewSel ? queuedChat.chat : lastChat;
-  const latest = candidate?.thread === targetThread ? candidate : null;
-  pendingSends.set(requestId, { requestId, draft: activeDraft, text: value, computer: currentComputer()?.id || '', app: currentApp, mode, version: draftVersions.get(activeDraft) || 0, revision: inputRevision,
-    mentions: JSON.stringify(mentionsFor(value)), attachmentIds: desktopAttachments.map(file => file.id),
-    ...(mode === 'chat' ? { scope: messageScope(), thread: targetThread, before: new Set((latest?.items || []).filter(it => it.k === 'human').map(it => it.i)),
-      beforeQueues: new Set((latest?.queued || []).map(it => it.id)), queuedSameText: (latest?.queued || []).filter(it => echoTextMatches(it, value)).length } : {}) });
-  document.dispatchEvent(new Event('composer-state'));
-  return { requestId, draft: activeDraft, draftEpoch };
-}
-function rememberSentInput(sent, receipt) {
-  const thread = receipt.sel?.split('|').pop() || sent.thread || '';
-  const key = [sent.computer, sent.app, thread].join('|');
-  const rows = (sentInputCache.get(key) || []).filter(row => row.requestId !== sent.requestId);
-  rows.push({ requestId: sent.requestId, ids: [...new Set([receipt.messageId, receipt.queueId].filter(Boolean))], text: sent.text });
-  sentInputCache.set(key, rows.slice(-10));
-}
-function confirmSent(m, render = true) {
-  if (m.pending) {
-    const sent = pendingSends.get(m.requestId);
-    if (sent && m.message) {
-      sent.confirmationError = m.message;
-      const echo = pendingEchoes.find(p => p.requestId === m.requestId);
-      if (echo) echo.unknown = true;
-      if (render) queueChatRender();
-    }
-    if (sent && sent.computer === (currentComputer()?.id || '') && sent.draft === draftKey()) {
-      if (m.message) status('发送结果未确认：' + m.message, false);
-      else if (!sent.confirmationError && ['正在发送…', '正在确认电脑端接收…', '连接已断开，发送结果待确认'].includes(pendingStatus)) status('正在确认电脑端接收…');
-    }
-    return;
-  }
-  const echo = pendingEchoes.find(p => p.requestId === m.requestId);
-  if (echo) {
-    echo.confirmed = true;
-    if (m.messageId) echo.messageId = m.messageId;
-    if (m.queueId) echo.queueId = m.queueId;
-    if (m.queued !== undefined) echo.kind = m.queued ? 'queue' : 'chat';
-    if (render) queueChatRender();
-  }
-  const sent = pendingSends.get(m.requestId);
-  if (!sent) return;
-  pendingSends.delete(m.requestId);
-  if (sent.mode === 'chat' && sent.app === 'codex' && (m.messageId || m.queueId)) rememberSentInput(sent, m);
-  for (const key of inputHistory.keys()) if (key.startsWith(sent.draft + '|')) inputHistory.delete(key);
-  const here = (currentComputer()?.id || '') === sent.computer && mode === sent.mode && (draftKey() === sent.draft || m.sel === viewSel);
-  const unchanged = sent.mode === 'chat' && currentApp !== 'fusion' ? composerSendMatches(sent)
-    : inputRevision === sent.revision && text.value === sent.text;
-  if ((!here || unchanged) && drafts.get(sent.draft) === sent.text && (draftVersions.get(sent.draft) || 0) === sent.version) {
-    drafts.delete(sent.draft); draftMentions.delete(sent.draft);
-    if (sent.mode === 'chat') dirtyDrafts.add(sent.draft);
-  }
-  if (here && (['正在发送…', '正在确认电脑端接收…', '连接已断开，发送结果待确认'].includes(pendingStatus) || $('msg').textContent === '发送结果未确认：' + sent.confirmationError) && ![...pendingSends.values()].some(p => p.draft === activeDraft)) {
-    status(m.queued ? 'Agent 正在运行，已加入排队，这一轮结束后自动发送' : '已发送');
-  }
-  if (here && unchanged) {
-    if (sent.mode === 'chat') { draftRevision++; pendingDesktopDraft = null; }
-    drafts.delete(activeDraft); draftMentions.delete(activeDraft);
-    text.value = ''; MN.mentions = []; MN.value = ''; mentionHide(text); autosize(); mirroredDraft = '';
-    if (sent.mode === 'chat') dirtyDrafts.add(activeDraft);
-    else dirtyDrafts.delete(activeDraft);
-    queueDraftSync();
-  } else if (here && sent.mode === 'chat' && !unchanged) {
-    draftRevision++; pendingDesktopDraft = null;
-    dirtyDrafts.add(activeDraft); queueDraftSync();
-  }
-  if (sent.mode === 'chat') {
-    submittedMessages.push({ ...sent, messageId: m.messageId, queueId: m.queueId, sentAt: m.sentAt || Date.now() });
-    if (here && lastChat && render) queueChatRender();
-  }
-  document.dispatchEvent(new Event('composer-state'));
-}
-function failPendingSend(requestId, message = '发送失败，请重试', report = true) {
-  const sent = pendingSends.get(requestId);
-  if (!sent) return;
-  pendingSends.delete(requestId);
-  const hadEcho = pendingEchoes.some(p => p.requestId === requestId);
-  pendingEchoes = pendingEchoes.filter(p => p.requestId !== requestId);
-  if (hadEcho) queueChatRender();
-  if (sent && (currentComputer()?.id || '') === sent.computer && draftKey() === sent.draft && text.value === '') {
-    text.value = sent.text; autosize();
-  }
-  if (report && (currentComputer()?.id || '') === sent.computer && draftKey() === sent.draft) status(message, false);
-  document.dispatchEvent(new Event('composer-state'));
-}
-function disconnectPendingSends() {
-  if (queueEditRequest) receiveQueueEdit({ ...queueEditRequest, ok: false, error: '连接已断开，操作结果待确认，编辑内容已保留' });
-  for (const sent of pendingSends.values()) {
-    const echo = pendingEchoes.find(p => p.requestId === sent.requestId);
-    if (echo) echo.unknown = true;
-    if ((currentComputer()?.id || '') === sent.computer && draftKey() === sent.draft) status('连接已断开，发送结果待确认');
-  }
-  if (pendingEchoes.length) queueChatRender();
-}
-function reconcileSent(chat) {
-  if (currentApp === 'codex') return; // Codex receipts come from the relay's native message source.
-  const matched = new Set(submittedMessages.filter(sent => sent.scope === messageScope() && (!sent.thread || sent.thread === chat.thread))
-    .flatMap(sent => [sent.messageId, sent.queueId].filter(Boolean)));
-  for (const [requestId, sent] of pendingSends) {
-    if (sent.mode !== 'chat' || sent.scope !== messageScope() || (sent.thread && sent.thread !== chat.thread)) continue;
-    const queued = (chat.queued || []).find(it => !sent.beforeQueues.has(it.id) && !matched.has(it.id) && it.t?.trim() === sent.text.trim().slice(0, 4000));
-    if (queued) { matched.add(queued.id); confirmSent({ requestId, queueId: queued.id, messageId: queued.messageId, sel: viewSel, queued: true }, false); continue; }
-    if (sent.queuedSameText) continue;
-    const item = chat.items.find(it => receiptMatchesHuman(it, sent) && !matched.has(it.i) && !it.nativeIds?.some(id => matched.has(id)) && !messageTimes.has(generationKey(chat) + '|' + it.i));
-    if (item) { matched.add(item.i); confirmSent({ requestId, messageId: item.i, sel: viewSel, queued: false, sentAt: item.sentAt || Date.now() }, false); }
-  }
-}
-function receiptMatchesHuman(it, receipt) {
-  if (it.k !== 'human' || receipt.before.has(it.i) || (it.nativeIds || []).some(id => receipt.beforeQueues.has(id))) return false;
-  if (receipt.messageId) return it.i === receipt.messageId;
-  if (receipt.queueId && it.nativeIds?.length) return it.nativeIds.includes(receipt.queueId);
-  return echoTextMatches(it, receipt.text);
-}
-function receiveQueueDone(m) {
-  receiveQueueEdit(m);
-  if (!m.ok || m.sel !== viewSel || m.action === 'read') return;
-  if (currentApp === 'codex' && m.action === 'edit') {
-    const key = [currentComputer()?.id || '', currentApp, viewSel.split('|').pop() || ''].join('|');
-    for (const row of sentInputCache.get(key) || []) if ((m.echoes || []).includes(row.requestId)) {
-      row.text = m.text;
-      row.ids = [...new Set([...row.ids, m.messageId, m.queueId].filter(Boolean))];
-    }
-  }
-  const removed = new Set();
-  for (const echo of pendingEchoes) {
-    if (echo.sel !== viewSel || !(m.echoes || []).includes(echo.requestId)) continue;
-    if (m.action === 'edit' && currentApp !== 'devin') {
-      echo.text = m.text;
-      if (m.queueId) echo.queueId = m.queueId;
-      if (m.messageId) echo.messageId = m.messageId;
-      const receipt = submittedMessages.find(row => row.requestId === echo.requestId);
-      if (receipt) Object.assign(receipt, { text: m.text, ...(m.queueId && { queueId: m.queueId }), ...(m.messageId && { messageId: m.messageId }) });
-    } else if (m.action !== 'send') removed.add(echo.requestId);
-  }
-  pendingEchoes = pendingEchoes.filter(row => !removed.has(row.requestId));
-  for (let n = submittedMessages.length - 1; n >= 0; n--) if (removed.has(submittedMessages[n].requestId)) submittedMessages.splice(n, 1);
-  queueChatRender();
-}
 function draftKey() { return [currentComputer()?.id || '', mode === 'terminal' ? currentTerminalId : viewSel, mode, ...(questionCompose?.sel === viewSel && mode === 'chat' ? [questionCompose.id] : [])].join('|'); }
 function saveDraft() { if (activeDraft) { drafts.set(activeDraft, text.value); draftMentions.set(activeDraft, MN.mentions.slice()); } }
 function restoreDraft() {
@@ -221,7 +51,15 @@ function queueDraftSync() {
   }, 400);
 }
 function receiveDraft(m) {
-  if (mode !== 'chat' || questionCompose || m.sel !== viewSel || m.draftEpoch !== draftEpoch || m.revision !== draftRevision) return;
+  if (mode !== 'chat' || questionCompose || m.sel !== viewSel || m.revision !== draftRevision) return;
+  if (m.t === 'draftAck' && !m.ok && m.requestedEpoch === draftEpoch && m.draftEpoch !== draftEpoch) {
+    draftEpoch = m.draftEpoch;
+    draftRevision++;
+    pendingDesktopDraft = null;
+    queueDraftSync();
+    return;
+  }
+  if (m.draftEpoch !== draftEpoch) return;
   if (m.t === 'draftAck') {
     if (m.ok && m.read) { draftAckRevision = m.revision; receiveDraft({ ...m, t: 'draft' }); }
     else if (m.ok && text.value === m.text) { draftAckRevision = m.revision; mirroredDraft = m.text; dirtyDrafts.delete(activeDraft); }
@@ -303,10 +141,15 @@ function insertComposerText(value, input = composerInput(), start = input.select
   input.focus();
 }
 function mentionToken(input = composerInput()) {
-  if (questionCompose || mode !== 'chat' || !supportsCapability('fileReferences', currentApp === 'devin' || currentApp === 'codex')) return null;
+  if (questionCompose || mode !== 'chat') return null;
   const caret = input.selectionStart ?? input.value.length;
   const value = input.value, head = value.slice(0, caret);
   const end = (() => { let i = caret; while (i < value.length && !/[\s@]/.test(value[i])) i++; return i; })();
+  if (currentApp === 'opencode') {
+    const m = /^\s*\/([^\s/@]*)$/.exec(head);
+    return m ? { start: caret - m[1].length - 1, caret, end, q: m[1], trigger: '/' } : null;
+  }
+  if (!supportsCapability('fileReferences', currentApp === 'devin' || currentApp === 'codex')) return null;
   if (currentApp === 'codex') {
     const m = /(^|\s)([@/])([^\s@]*)$/.exec(head);
     return m ? { start: caret - m[3].length - 1, caret, end, q: m[3], trigger: m[2] } : null;
@@ -391,8 +234,17 @@ function mentionRequestMatches(request, input) {
   return request?.sel === viewSel && request.revision === inputRevision
     && request.value === input.value && request.caret === input.selectionStart;
 }
+function submitGoalCommand(input) {
+  if (mode !== 'chat' || currentApp !== 'codex' || MN.mentions.length) return false;
+  const goal = /^\s*\/goal(?:\s+([\s\S]+))?\s*$/i.exec(input.value);
+  if (!goal) return false;
+  mentionHide(input);
+  openCodexGoal(goal[1]?.trim());
+  return true;
+}
 function submitComposerCommand(input = text) {
   if (mode !== 'chat' || currentApp !== 'codex' || MN.mentions.length) return false;
+  if (submitGoalCommand(input)) return true;
   const match = /^\s*\/([^\s/]+)\s*$/.exec(input.value);
   if (!match) return false;
   const token = { start: 0, end: input.value.length, q: match[1], trigger: '/' };
@@ -416,7 +268,20 @@ function pickMention(e, input = composerInput()) {
 }
 function selectComposerMention(r, input, t = mentionToken(input)) {
   if (!r || (!t && !MN.parent)) return;
+  if (currentApp === 'opencode' && t?.trigger === '/') {
+    insertComposerText(r.label + (input.value[t.end] === ' ' ? '' : ' '), input, t.start, t.end);
+    mentionHide(input);
+    return;
+  }
   if (MN.root) return mentionAsk({ cat: r.label }, input);
+  if (currentApp === 'codex' && r.section === 'commands' && r.key === 'goal') {
+    if (t) {
+      input.setRangeText('', t.start, t.end, 'end');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    mentionHide(input);
+    return openCodexGoal();
+  }
   if (currentApp === 'codex' && (r.key === 'context-action:pick-local-files' || (r.section === 'context-actions' && r.label === 'Files and folders'))) {
     return openCodexFilePicker(t, input);
   }
@@ -490,36 +355,67 @@ document.addEventListener('selectionchange', () => {
   const input = composerInput();
   if (document.activeElement === input) { mirrorComposerSelection(input); mentionUpdate(input); }
 });
-// Devin while its turn runs: Queue (default, Enter) or Send now (interrupts the turn, after confirmation).
 let chatBusy = false;
-function devinBusySplit() { return mode === 'chat' && currentApp === 'devin' && supportsCapability('queue') && supportsCapability('steer') && chatBusy; }
+function devinBusyComposer() { return mode === 'chat' && currentApp === 'devin' && chatBusy; }
+function devinActionState(name) {
+  return !chatStale && lastChat?.thread === viewSel.split('|').at(-1) ? lastChat.devinActions?.[name] : null;
+}
+function devinComposerAction() {
+  if (!devinBusyComposer()) return '';
+  if (devinActionState('queue')?.available) return 'queue';
+  if (devinActionState('steer')?.available) return 'steer';
+  return '';
+}
+function devinSecondaryAction() {
+  if (devinComposerAction() !== 'queue') return '';
+  if (devinActionState('steer')?.available) return 'steer';
+  const { runtime, provider } = lastChat.devinActions;
+  if (runtime === 'legacy-acp' && provider === 'devin-cli') return '';
+  if (devinActionState('queueNow')?.available) return 'now';
+  return '';
+}
 function cursorBusyQueue() { return mode === 'chat' && currentApp === 'cursor' && supportsCapability('queue') && chatBusy; }
 function codexFollow() {
   const follow = lastChat?.codex?.follow;
   return mode === 'chat' && currentApp === 'codex' && chatBusy && (follow === 'queue' || follow === 'steer') ? follow : '';
 }
 $('stop').onclick = async () => {
-  if (!await ask('停止 Agent？\n它这一轮正在做的事会中断。', '停止', true)) return;
-  if (send({ t: 'stop' }) === false) return;
-  if (currentApp !== 'fusion') for (const [id, pending] of pendingSends) {
-    if (pending.mode === 'chat' && pending.scope === messageScope() && (!pending.thread || pending.thread === lastChat?.thread)) failPendingSend(id, '', false);
-  }
+  if (currentApp === 'devin' && !devinActionState('cancel')?.available)
+    return status(devinActionState('cancel')?.reason || '正在核对当前 Devin 会话的原生停止能力', false);
+  const source = SourceRef.current('stop'), originalMode = mode;
+  const devinTurnId = currentApp === 'devin' ? lastChat?.devinActions?.turnId : null;
+  const codexTurnId = currentApp === 'codex' && !chatStale && viewSel.split('|')[1] === 'backend'
+    && lastChat?.thread === viewSel.split('|').at(-1) && lastChat.busy && lastChat.queued?.length ? lastChat.run?.id : null;
+  const question = codexTurnId ? '停止 Codex？\n仅停止本轮后，下一条排队消息将继续运行。'
+    : '停止 Agent？\n它这一轮正在做的事会中断。';
+  const choice = await ask(question,
+    codexTurnId ? '停止并暂停队列' : '停止', true, codexTurnId ? '仅停止本轮' : '');
+  if (!choice || mode !== originalMode || !source.isCurrent()) return;
+  if (devinTurnId != null && lastChat?.devinActions?.turnId !== devinTurnId)
+    return status('Devin 原生轮次已变化，请核对后再停止', false);
+  const exact = choice === 'alternate';
+  if (exact && (chatStale || !lastChat?.busy || lastChat.run?.id !== codexTurnId))
+    return status('Codex 原生轮次已变化，请核对后再停止', false);
+  if (send({ t: 'stop', sel: source.selection, ...(devinTurnId != null && { devinTurnId }),
+    ...(exact && { codexTurnId }) }) === false) return;
   status('正在停止…');
 };
 function updateSendMode() {
   for (const id of ['add', 'img', 'uploadDoc']) $(id).hidden = false;
   if (typeof updateVoiceButton === 'function') updateVoiceButton();
   const answering = mode === 'chat' && questionCompose?.sel === viewSel;
-  const split = !answering && devinBusySplit();
-  const follow = answering ? '' : codexFollow();
+  const split = !answering && devinSecondaryAction();
+  const codex = !answering && codexFollow();
+  const follow = answering ? '' : devinComposerAction() || codex;
   const queue = !answering && (cursorBusyQueue() || follow === 'queue');
-  const label = answering ? '提交回答' : mode === 'terminal' ? '发送' : split || queue ? '排队' : follow === 'steer' ? '立即追加' : '发送';
+  const label = answering ? '提交回答' : mode === 'terminal' ? '发送' : queue ? '排队' : follow === 'steer' ? '立即追加' : '发送';
   if ($('send').textContent !== label) $('send').textContent = label;
   $('send').setAttribute('aria-label', I18N.tr(mode === 'terminal' ? '发送到终端' : label));
-  $('sendNow').hidden = !split && !follow;
+  $('sendNow').hidden = !split && !codex;
   $('sendNow').textContent = follow === 'steer' ? '改为排队' : '立即追加';
-  if (split) $('sendNow').textContent = '立即发送';
-  document.body.classList.toggle('sendSplit', split || !!follow);
+  if (split === 'now') $('sendNow').textContent = '立即发送';
+  $('stop').title = (currentApp === 'devin' && devinActionState('cancel')?.reason) || '停止生成';
+  document.body.classList.toggle('sendSplit', !$('sendNow').hidden);
   updateComposeCompact();
   document.dispatchEvent(new Event('composer-state'));
 }
@@ -689,30 +585,46 @@ function submitComposerReceipt(v, when) {
   if (send({ t: 'send', text: v, submit: true, ...receipt, ...(when ? { when } : {}), ...mentionsFor(v) }) === false) failPendingSend(receipt.requestId);
   if (mode === 'chat') jumpToLatest();
 }
+function composerUploadsReady() {
+  if (pendingImageUploads()) { status('图片尚未上传完成；失败图片请重试或删除', false); return false; }
+  if (pendingDocumentUploads()) { status('请等文件上传完成再发送', false); return false; }
+  return true;
+}
 function sendComposer() {
   if ($('send').disabled) return;
   if (mode === 'terminal') return sendTerminalInput();
   cancelVoice();
   if (mode === 'chat' && questionCompose?.sel === viewSel) return submitQuestionCompose();
-  if (mode === 'chat' && pendingImageUploads()) return status('图片尚未上传完成；失败图片请重试或删除', false);
+  if (mode === 'chat' && !composerUploadsReady()) return;
   const v = text.value;
   if (!v.trim() && !$('attachments').children.length) return;
   if (submitComposerCommand()) return;
   saveDraft();
-  const follow = codexFollow();
-  const when = devinBusySplit() || cursorBusyQueue() || follow === 'queue' ? 'queue' : follow === 'steer' ? 'now' : '';
+  const devin = devinComposerAction();
+  if (devinBusyComposer() && !devin)
+    return status(devinActionState('queue')?.reason || '正在核对当前 Devin 会话的排队和追加能力，草稿已保留', false);
+  const follow = devin || codexFollow();
+  const when = cursorBusyQueue() || follow === 'queue' ? 'queue' : follow === 'steer' ? 'now' : '';
   submitComposerReceipt(v, when);
 }
 async function sendComposerNow() {
   if ($('sendNow').disabled) return;
   cancelVoice();
-  if (pendingImageUploads()) return status('图片尚未上传完成；失败图片请重试或删除', false);
+  if (!composerUploadsReady()) return;
   const v = text.value;
   if (!v.trim() && !$('attachments').children.length) return;
+  if (submitGoalCommand(text)) return;
   saveDraft();
+  const source = SourceRef.current('send'), originalMode = mode;
+  const revision = inputRevision;
+  const devin = devinSecondaryAction();
+  if (currentApp === 'devin' && !devin) return;
   const follow = codexFollow();
   const steer = !follow || follow === 'queue';
-  if (!await ask(steer ? '立即追加到当前任务？' : '改为排队，等当前任务结束后再发送？', steer ? '立即追加' : '排队', true)) return;
+  if (!await ask(devin === 'now' ? '现在发送这条消息？' : steer ? '立即追加到当前任务？' : '改为排队，等当前任务结束后再发送？',
+    devin === 'now' ? '立即发送' : steer ? '立即追加' : '排队', true)) return;
+  if (mode !== originalMode || !source.isCurrent() || revision !== inputRevision || text.value !== v || !windowReady || !composerUploadsReady()) return;
+  if (devin && devinSecondaryAction() !== devin) return status('原生会话状态已变化，草稿已保留', false);
   submitComposerReceipt(v, steer ? 'now' : 'queue');
 }
 $('send').onclick = sendComposer;

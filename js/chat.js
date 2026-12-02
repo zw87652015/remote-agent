@@ -74,12 +74,20 @@ function restoreOpenCodeAnswers(form) {
     const custom = field.querySelector('[data-opencode-custom]');
     if (custom) custom.value = draft.custom;
   });
+  if ([...openCodeQuestionSubmissions.values()].some(row => row.id === form.dataset.opencodeQuestion && row.scope === questionScope()))
+    form.querySelectorAll('input, button').forEach(node => { node.disabled = true; });
   form.oninput = form.onchange = () => captureOpenCodeAnswers(form);
 }
 function finishOpenCodeQuestion(message) {
   const pending = openCodeQuestionSubmissions.get(message.requestId);
-  if (!pending || pending.id !== message.id) return;
+  if (!pending || message.id != null && pending.id !== message.id) return;
+  if (message.unknown) {
+    pending.unknown = true;
+    if (pending.scope === questionScope() && pending.sel === viewSel) status(message.error || '回答结果未确认，请核对原生问卷', false);
+    return;
+  }
   openCodeQuestionSubmissions.delete(message.requestId);
+  desktopOperations.remove(pending.operationId);
   if (message.ok) clearQuestionDraft(pending.id, pending.scope);
   if (pending.scope !== questionScope() || pending.sel !== viewSel) return;
   const form = [...list.querySelectorAll('[data-opencode-question]')].find(form => form.dataset.opencodeQuestion === pending.id);
@@ -88,22 +96,37 @@ function finishOpenCodeQuestion(message) {
     status(message.error, false);
   }
 }
-list.addEventListener('submit', e => {
-  const form = e.target.closest('[data-opencode-question]');
-  if (!form) return;
-  e.preventDefault();
-  captureOpenCodeAnswers(form);
-  const reject = e.submitter?.name === 'reject';
-  const answers = [...form.querySelectorAll('[data-opencode-answer]')].map(field => {
+function openCodeQuestionHtml(it, attributes = '') {
+  return `<form data-opencode-question="${esc(it.requestID)}" ${attributes}>${it.questions.map((question, qi) =>
+    `<fieldset data-opencode-answer data-multiple="${question.multiple === true}"><legend class="ovRaw">${esc(question.header)} · ${esc(question.question)}</legend>${question.options.map(option =>
+      `<label class="opencode-option ovRaw"><input type="${question.multiple ? 'checkbox' : 'radio'}" name="answer-${qi}" value="${esc(option.label)}"><span>${esc(option.label)}${option.description ? `<small>${esc(option.description)}</small>` : ''}</span></label>`).join('')}
+    ${question.custom !== false ? '<input data-opencode-custom placeholder="其他回答" aria-label="其他回答">' : ''}</fieldset>`).join('')}
+    <div class="btns"><button type="submit">提交回答</button><button type="submit" name="reject" value="1">拒绝</button></div></form>`;
+}
+function openCodeQuestionAnswers(form) {
+  return [...form.querySelectorAll('[data-opencode-answer]')].map(field => {
     const values = [...field.querySelectorAll('input:checked')].map(input => input.value);
     const custom = field.querySelector('[data-opencode-custom]')?.value.trim();
-    return custom ? field.dataset.multiple === 'true' ? [...values, custom] : [custom] : values;
+    return custom ? field.dataset.multiple === 'true' ? [...new Set([...values, custom])] : [custom] : values;
   });
+}
+list.addEventListener('submit', e => {
+  const form = e.target.closest('[data-opencode-question]');
+  if (!form || form.hasAttribute('data-fusion-opencode')) return;
+  e.preventDefault();
+  if ([...openCodeQuestionSubmissions.values()].some(row => row.id === form.dataset.opencodeQuestion && row.scope === questionScope())) return;
+  captureOpenCodeAnswers(form);
+  const reject = e.submitter?.name === 'reject';
+  const answers = openCodeQuestionAnswers(form);
   if (!reject && answers.some(values => !values.length)) return status(I18N.tr('请回答所有问题'), false);
   const requestId = crypto.randomUUID();
-  if (send({ t: 'opencodeQuestion', id: form.dataset.opencodeQuestion, requestId, answers, reject })) {
-    openCodeQuestionSubmissions.set(requestId, { id: form.dataset.opencodeQuestion, scope: questionScope(), sel: viewSel });
+  const action = { t: 'opencodeQuestion', id: form.dataset.opencodeQuestion, requestId, operationId: crypto.randomUUID(), answers, reject };
+  openCodeQuestionSubmissions.set(requestId, { id: action.id, operationId: action.operationId, scope: questionScope(), sel: viewSel });
+  try {
+    if (!send(action)) { openCodeQuestionSubmissions.delete(requestId); return; }
     form.querySelectorAll('input, button').forEach(input => { input.disabled = true; });
+  } catch (error) {
+    finishOpenCodeQuestion({ requestId, ok: false, error: error.message });
   }
 });
 const thoughtFull = new Map();
@@ -250,13 +273,15 @@ function renderTool(el, it) {
     return;
   }
   if (it.kind === 'edit') {
-    const stats = it.src === 'codex' && (it.add == null || it.del == null) ? '<span class="stat">差异行数未获取</span>'
+    const stats = it.src === 'devin' && it.add == null && it.del == null ? ''
+      : it.src === 'codex' && (it.add == null || it.del == null) ? '<span class="stat">差异行数未获取</span>'
       : it.src === 'codex' && it.add === 0 && it.del === 0 ? '<span class="stat">无文本行变化</span>'
         : `<span class="stat add">+${it.add || 0}</span><span class="stat del">-${it.del || 0}</span>`;
     const diff = (it.diff || []).map(([ty, text]) => `<div class="dl ${ty === '+' ? 'di' : ty === '-' ? 'dd' : ty === '…' ? 'dm' : ''}">${esc(ty === '…' ? text : ty + ' ' + text)}</div>`).join('');
     el.innerHTML = `<div class="trow toggle" data-ttoggle${it.lazy ? ' data-lazy="1"' : ''}>${icon}<span class="tl">${esc(TOOL_LABEL.edit)}</span><code class="chip" data-file="${esc(it.f || '')}">${esc(it.f || '')}</code>`
       + stats + '<span class="chev">▾</span></div>'
-      + `<div class="tdiff">${diff}</div>`;
+      + (diff || it.src !== 'devin' ? `<div class="tdiff">${diff}</div>` : '')
+      + (it.src === 'devin' && it.output ? `<pre class="tcmd">${esc(it.output)}</pre>` : '');
     return;
   }
   const label = TOOL_LABEL[it.kind] || ((it.t || '').match(/^\S+/) || [''])[0];
@@ -304,9 +329,48 @@ function syncCodexAutoRetry(chat, stale = false, sel = viewSel) {
   const signature = JSON.stringify(settings);
   if (signature !== codexRetryConfig && send(settings)) codexRetryConfig = signature;
 }
+function appendChatImages(el, item, refs) {
+  const shown = new Set();
+  const imageKey = source => chatImageId(source) || codexMarkdown.normalizeLink(source);
+  if (item.k === 'assistant') {
+    for (const marker of el.querySelectorAll('[data-chat-image-ref]')) {
+      const { chatImageRef, chatImageAlt } = marker.dataset;
+      marker.outerHTML = replyImageHtml(chatImageRef, chatImageAlt, refs);
+    }
+    for (const img of el.querySelectorAll('img')) {
+      const ref = img.dataset.chatImage ? 'chat-image:' + img.dataset.chatImage : img.getAttribute('src');
+      if (!ref) continue;
+      const key = imageKey(replyImageSource(ref, refs));
+      if (shown.has(key)) img.remove();
+      else shown.add(key);
+    }
+    for (const chip of el.querySelectorAll('code[data-file]')) {
+      const match = refs.get(codexMarkdown.normalizeLink(chip.dataset.file));
+      if (!match || !markdownFile(match.file)) continue;
+      chip.dataset.file = match.file;
+      const id = chatImageId(match.source);
+      if (shown.has(id)) continue;
+      shown.add(id);
+      chip.insertAdjacentHTML('beforebegin', chatImageHtml(match.source, chip.textContent));
+    }
+  }
+  const human = item.k === 'human', gallery = [];
+  for (const ref of item.images || []) {
+    const source = replyImageSource(ref, refs);
+    const image = chatImageHtml(source, '', !human);
+    if (!image) continue;
+    const key = imageKey(source);
+    if (!human && shown.has(key)) continue;
+    shown.add(key);
+    const href = chatImageId(source) ? '' : ` href="${esc(source)}"`;
+    gallery.push(`<a${human ? ' class="sentImage"' : ''}${href} target="_blank" rel="noopener">${image}</a>`);
+  }
+  if (gallery.length) el.insertAdjacentHTML('beforeend', `<div class="chatMediaGallery">${gallery.join('')}</div>`);
+}
 function renderItem(it, readOnly = false) {
   if (readOnly) it = { ...it, lazy: false, b: [], actions: [], agents: [] };
   const el = document.createElement('div');
+  const imageRefs = replyImageRefs(it);
   el.className = 'msg ' + it.k;
   el.dataset.i = it.i;
   if (readOnly) el.dataset.readOnly = '1';
@@ -329,14 +393,8 @@ function renderItem(it, readOnly = false) {
     if (it.src === 'devin' && !readOnly) el.insertAdjacentHTML('beforeend', `<div class="rv"><button class="foldBtn" data-fold="${esc(it.i)}" title="折叠这一轮">▾</button><span class="turnSum"></span><button class="revertBtn" data-revert="${esc(it.i)}">回到这里</button></div>`);
   }
   // it.h comes from the whitelist sanitizer in server/page/common.js (clean): plain tags only, text escaped.
-  else if (it.k === 'assistant') { el.copyText = it.t || ''; el.innerHTML = currentApp === 'codex' || it.bodyFormat === 'markdown' ? codexReplyHtml(it) : currentApp === 'opencode' ? codexMarkdown.render(it.t || '') : it.h || ''; dressMessage(el); }
-  else if (it.k === 'opencodeQuestion') {
-    el.innerHTML = `<form data-opencode-question="${esc(it.requestID)}">${it.questions.map((question, qi) =>
-      `<fieldset data-opencode-answer data-multiple="${question.multiple === true}"><legend class="ovRaw">${esc(question.header)} · ${esc(question.question)}</legend>${question.options.map(option =>
-        `<label class="opencode-option ovRaw"><input type="${question.multiple ? 'checkbox' : 'radio'}" name="answer-${qi}" value="${esc(option.label)}"><span>${esc(option.label)}${option.description ? `<small>${esc(option.description)}</small>` : ''}</span></label>`).join('')}
-      ${question.custom !== false ? '<input data-opencode-custom placeholder="其他回答" aria-label="其他回答">' : ''}</fieldset>`).join('')}
-      <div class="btns"><button type="submit">提交回答</button><button type="submit" name="reject" value="1">拒绝</button></div></form>`;
-  }
+  else if (it.k === 'assistant') { el.copyText = it.t || ''; el.innerHTML = currentApp === 'codex' || it.bodyFormat === 'markdown' ? codexReplyHtml(it, imageRefs) : currentApp === 'opencode' ? codexMarkdown.render(it.t || '', { imageRefs }) : it.h || ''; dressMessage(el); }
+  else if (it.k === 'opencodeQuestion') el.innerHTML = openCodeQuestionHtml(it);
   else if (it.k === 'thinking') {
     const lines = String(it.t || '').split('\n');
     el.copyText = lines.length > 1 ? lines.slice(1).join('\n') : (it.t || '');
@@ -344,7 +402,11 @@ function renderItem(it, readOnly = false) {
   }
   else if (it.k === 'tool') {
     el.copyText = it.t || '';
-    if (it.kind && (it.src === 'devin' || it.src === 'codex' || it.src === 'opencode')) { renderTool(el, it); el.classList.add('toolrow'); if (it.lazy ? openCodeTools.has(it.i) : it.kind !== 'command' || it.keep) el.classList.add('open'); }
+    if (it.kind && (it.src === 'devin' || it.src === 'codex' || it.src === 'opencode'
+      || it.src === 'cursor' && (it.kind === 'command' || it.kind === 'edit' && it.diff?.length))) {
+      renderTool(el, it); el.classList.add('toolrow');
+      if (it.lazy ? openCodeTools.has(it.i) : it.kind !== 'command' || it.keep) el.classList.add('open');
+    }
     else {
       el.innerHTML = `<div class="txt">${esc(it.t || '')}</div>`;
       if (it.f) el.dataset.file = it.f;
@@ -353,6 +415,18 @@ function renderItem(it, readOnly = false) {
   else el.textContent = it.t || '';
   if (it.k === 'opencodeQuestion') restoreOpenCodeAnswers(el.querySelector('form'));
   if (it.agents?.length) el.insertAdjacentHTML('beforeend', '<div class="btns agentActions"></div>');
+  appendChatImages(el, it, imageRefs);
+  if (el.querySelector('[data-chat-image], .sentImage img')) {
+    el.chatImagesReady = loadChatImages(el).then(() => {
+      if (it.k !== 'human') return;
+      const images = [...el.querySelectorAll('.sentImage img')];
+      if (images.length && images.every(img => img.complete && img.naturalWidth)) {
+        const bubble = el.querySelector('.bubble');
+        bubble.textContent = (it.t || '').replace(/(?:\n)?\[图片 \d+\](?=\n\[附件 \d+\]$|$)/, '');
+        bubble.hidden = !bubble.textContent.trim();
+      }
+    });
+  }
   if (it.children?.length) {
     const children = document.createElement('div');
     children.className = 'taskChildren';
@@ -364,20 +438,6 @@ function renderItem(it, readOnly = false) {
       details.append(summary, ...child.items.map(item => renderItem(item, true))); children.append(details);
     }
     el.append(children);
-  }
-  if (it.images?.length) {
-    el.insertAdjacentHTML('beforeend', it.images.filter(src => /^(https?:|data:image\/|chat-image:)/.test(src)).map(src => src.startsWith('chat-image:')
-      ? `<a class="${it.k === 'human' ? 'sentImage' : ''}" target="_blank" rel="noopener"><img data-chat-image="${esc(src.slice(11))}" alt="生成的图片" style="max-width:100%;border-radius:8px"></a>`
-      : `<a class="${it.k === 'human' ? 'sentImage' : ''}" href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" alt="生成的图片" style="max-width:100%;border-radius:8px"></a>`).join(''));
-    el.chatImagesReady = loadChatImages(el).then(() => {
-      if (it.k !== 'human') return;
-      const images = [...el.querySelectorAll('.sentImage img')];
-      if (images.length && images.every(img => img.complete && img.naturalWidth)) {
-        const bubble = el.querySelector('.bubble');
-        bubble.textContent = (it.t || '').replace(/(?:\n)?\[图片 \d+\](?=\n\[附件 \d+\]$|$)/, '');
-        bubble.hidden = !bubble.textContent.trim();
-      }
-    });
   }
   paintItemActions(el, it);
   if (it.k !== 'human') addImageCopyButtons(el);
@@ -429,7 +489,6 @@ function noteSwitch(chat) {
 
 let lastChat = null, mirroredDraft = '';
 const submittedMessages = [], messageTimes = new Map(), generationClocks = new Map();
-const messageScope = () => [currentComputer()?.id || '', currentApp, currentComputer()?.windowId || ''].join('|');
 const generationKey = chat => messageScope() + '|' + (chat?.thread || '');
 let activeGeneration = '';
 function withMessageTimes(chat) {

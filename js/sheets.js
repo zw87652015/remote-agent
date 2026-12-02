@@ -1,6 +1,6 @@
 /* ---------- bottom sheet ---------- */
 let sheetKind = null;
-let menuRefreshTimer = 0;
+let menuRefreshFrame = 0;
 let menuPending = null, menuPickRequest = 0, modelSwitchRequest = null;
 let projectEntry = null;
 function finishModelPick(m) {
@@ -8,11 +8,13 @@ function finishModelPick(m) {
   modelSwitchRequest = null;
   if (m.sel !== viewSel) return;
   if (m.kind === 'fast') {
-    $('sheet').querySelectorAll('[data-fast]').forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); button.querySelector('[data-fast-pending]')?.remove(); });
+    $('sheet').querySelectorAll('[data-fast], [data-speed-id]').forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); button.querySelector('[data-fast-pending]')?.remove(); });
     return;
   }
-  if (m.kind === 'permission' && currentApp === 'opencode') {
+  if (m.kind === 'permission' && ['codex', 'opencode'].includes(currentApp)) {
     menuCache.delete(menuCacheKey('permission'));
+    if (m.ok && currentApp === 'codex' && lastChat?.thread === viewSel.split('|').at(-1))
+      queueChatRender({ ...lastChat, permission: m.label }, false, viewSel);
     if (m.ok) status(`已切换到 ${m.label}`);
     return;
   }
@@ -96,7 +98,7 @@ function agentSessionAvailable(row, app = currentApp) {
 }
 function receiveSessionLibrary(message) {
   if (message.computer !== currentComputer()?.id) return;
-  sharedAgentLibrary = message;
+  sharedAgentLibrary = { ...message, receivedAt: performance.now() };
   for (const app of ['cursor', 'devin', 'codex', 'opencode']) {
     const prefix = currentComputer().key + ':' + app;
     for (const [key, list] of [...agentLists]) {
@@ -111,7 +113,7 @@ function receiveSessionLibrary(message) {
   }
   if (sheetKind === 'agents') renderAgentList();
   const here = currentComputer();
-  if (windowReady && !navigationPending && !agentSessionAvailable({ id: here.threadId }))
+  if (windowReady && !selectedConversation.navigation && !agentSessionAvailable({ id: here.threadId }))
     send({ t: 'attach', id: here.win, windowId: here.windowId, threadId: '' });
 }
 function receiveSessionChange(message) {
@@ -127,10 +129,9 @@ function receiveSessionChange(message) {
   if (message.action !== 'rename' && currentApp === message.app && here.threadId === message.id)
     send({ t: 'attach', id: here.win, windowId: here.windowId, threadId: '' });
 }
-function agentSessionCommon(record) {
-  const lastMessageAt = Number(record.lastMessageAt) || 0;
-  const ageDays = lastMessageAt > 0 && lastMessageAt <= Date.now() ? (Date.now() - lastMessageAt) / 86400000 : Infinity;
-  return record.favorite === true || (lastMessageAt > 0 && ageDays <= 7);
+function agentSessionCommon(record, now) {
+  const at = record.lastMessageAt;
+  return record.favorite === true || Number.isFinite(at) && at > 0 && at <= now && now - at <= 7 * 86400000;
 }
 function agentUsageInfo(a) {
   const thread = agentThreadKey(a);
@@ -139,7 +140,11 @@ function agentUsageInfo(a) {
   const lastUsed = Math.max(Number(a.lastUsed) || 0, Number(saved.last) || 0, opened);
   const shared = sharedAgentRecord(a.id);
   const favorite = shared.favorite === true;
-  return { ...a, ...(shared.title && !a.ui ? { title: shared.title } : {}), lastUsed, favorite, common: agentSessionCommon(shared) };
+  const lastMessageAt = Math.max(shared.lastMessageAt || 0, shared.statuses?.[a.host || '']?.lastActivityAt || 0);
+  const now = Number.isFinite(sharedAgentLibrary.now) ? sharedAgentLibrary.now + performance.now() - sharedAgentLibrary.receivedAt
+    : ovSt.get(currentComputer()?.id)?.data?.now ?? Date.now();
+  return { ...a, ...(shared.title && !a.ui ? { title: shared.title } : {}), lastUsed, favorite,
+    common: a.running === true || !!a.waiting || agentSessionCommon({ favorite, lastMessageAt }, now) };
 }
 function agentFavoriteState(id) {
   return sharedAgentRecord(id).favorite === true;
@@ -175,16 +180,18 @@ function rememberAgentOpen(m) {
     pendingAgentOpen = '';
   }
 }
-function openSheet(kind, html) {
+function openSheet(kind, content) {
+  if (sheetKind === 'phone-control' && kind !== 'phone-control') closePhoneControl();
   if (!['agents', 'agent-actions', 'projects', 'project-trust', 'computer-files'].includes(kind)) projectEntry = null;
   if (kind !== 'ask') askDone?.(false);
   if (kind !== 'agents') pendingProjectReveal = null;
   if (sheetKind === 'devices' && kind !== 'devices') deviceInviteGeneration++;
   cancelDocs();
-  if (kind !== 'menu') { clearTimeout(menuRefreshTimer); menuPending = null; }
+  if (kind !== 'menu') { cancelAnimationFrame(menuRefreshFrame); menuPending = null; }
   if (kind !== 'devices') clearTimeout(deviceListTimer);
   const leavingVoice = sheetKind === 'local-voice' && kind !== 'local-voice';
   const sheet = $('sheet');
+  const freshContent = !sheet.classList.contains('open') || sheetKind !== kind;
   const navScroll = sheetKind === kind ? sheet.querySelector('.codexSettingsNav')?.scrollLeft : 0;
   const swap = sheet.classList.contains('open') && sheetKind && sheetKind !== kind
     && !matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -192,7 +199,8 @@ function openSheet(kind, html) {
   sheetKind = kind;
   if (kind !== 'windows') delete sheet._winSig;
   sheet.dataset.kind = kind;
-  sheet.innerHTML = html;
+  if (Array.isArray(content)) sheet.replaceChildren(...content);
+  else sheet.innerHTML = content;
   const nav = sheet.querySelector('.codexSettingsNav');
   if (nav) nav.scrollLeft = navScroll || 0;
   if (swap) {
@@ -210,16 +218,19 @@ function openSheet(kind, html) {
   }
   $('shade').classList.add('open');
   sheet.classList.add('open');
-  if (kind === 'agents') sheet.scrollTop = 0;
+  // Reusing the same sheet DOM retained the previous menu's scrollTop.
+  // A freshly opened menu could place its first action behind the sticky header.
+  if (freshContent || kind === 'agents') sheet.scrollTop = 0;
   if (leavingVoice) scheduleVoiceWarmup();
 }
 function closeSheet() {
+  if (sheetKind === 'phone-control') closePhoneControl();
   projectEntry = null;
   askDone?.(false);
   agentActionTarget = null;
   pendingProjectReveal = null;
   cancelDocs();
-  clearTimeout(menuRefreshTimer);
+  cancelAnimationFrame(menuRefreshFrame);
   clearTimeout(deviceListTimer);
   const leavingVoice = sheetKind === 'local-voice';
   if (sheetKind === 'settings') send({ t: 'closeDesktopSettings' });
@@ -261,7 +272,7 @@ $('shade').onclick = () => { closeSheet(); };
 // Confirmation for anything that interrupts the Agent or throws work away; resolves false if dismissed.
 let askDone = null;
 const confirmationScope = () => [currentComputer()?.id || '', viewSel, mode].join('|');
-function ask(question, ok = '确定', scoped = false) {
+function ask(question, ok = '确定', scoped = false, alternate = '') {
   askDone?.(false);
   const owner = scoped ? confirmationScope() : '';
   return new Promise(resolve => {
@@ -269,11 +280,14 @@ function ask(question, ok = '确定', scoped = false) {
     askDone = v => {
       if (scoped) document.removeEventListener('composer-state', changed);
       askDone = null;
-      resolve(v && (!scoped || owner === confirmationScope()));
+      resolve(!scoped || owner === confirmationScope() ? v : false);
     };
     if (scoped) document.addEventListener('composer-state', changed);
     openSheet('ask', `<h3 class="askQ">${esc(question)}</h3><div class="askBtns">`
-      + `<button id="askNo">取消</button><button id="askOk" class="danger">${esc(ok)}</button></div>`);
+      + '<button id="askNo">取消</button>'
+      + (alternate ? `<button id="askAlternate">${esc(alternate)}</button>` : '')
+      + `<button id="askOk" class="danger">${esc(ok)}</button></div>`);
+    if (alternate) $('askAlternate').onclick = () => { askDone?.('alternate'); closeSheet(); };
     $('askOk').onclick = () => { askDone?.(true); closeSheet(); };
     $('askNo').onclick = () => { closeSheet(); };
   });
@@ -451,14 +465,14 @@ function paintSurface() {
 function startEditor() {
   const state = capabilityState('editor');
   if (!state.available) return status(state.reason, false);
-  clearTimeout(menuRefreshTimer);
+  cancelAnimationFrame(menuRefreshFrame);
   return openComputerFiles(currentComputer().id, { current: true });
 }
 $('pickEditor').onclick = startEditor;
 function showComputerActions(id, app = '') {
   const entry = ovList.find(e => e.id === id);
   const list = ovSt.get(id)?.data?.windows || [];
-  const link = computerSockets.get(entry.c.key);
+  const link = linkForComputerKey(entry.c.key);
   const catalog = link.metadata.get('agentCatalog')?.agents || [];
   app ||= list.find(w => w.windowId === entry.c.windowId)?.app || list[0]?.app || 'cursor';
   const names = { cursor: 'Cursor', devin: 'Devin', codex: 'Codex', opencode: 'OpenCode' };
@@ -481,8 +495,16 @@ function showComputerFiles() {
   const rows = computerFileEntries(state, entries).map(e => `<button class="opt editorEntry${e.directory ? ' editorFolder' : ''}" data-computer-path="${esc(e.path)}" data-computer-directory="${!!e.directory}" ${e.selectable ? '' : 'disabled'}>${fileEntryIcon(e.directory)}<span class="lbl ovRaw">${esc(e.name)}</span>${e.directory ? '<span class="editorEntryArrow" aria-hidden="true">›</span>' : `<span class="sub">${e.selectable ? fmtSize(e.size) : state.project ? I18N.tr('仅可选择文件夹') : I18N.tr('不可读取')}</span>`}</button>`).join('');
   const owner = state.project?.owner;
   const context = owner ? ` · Fusion · ${OV_AGENT[owner.app]}` : '';
-  const actions = state.project && dir && !state.message && !state.error && state.path === dir.path ? '<div class="computerFileActions"><button class="opt" data-computer-project="open">打开此文件夹</button><button class="opt" data-computer-project="chat">在此项目新建会话</button><button class="opt" data-computer-project="new">新建项目并创建会话</button></div>' : '';
-  openSheet('computer-files', `<h3>${I18N.tr(state.project ? '选择文件夹' : '打开文件')}</h3><p class="hint ovRaw">${esc(state.computer.name + context)}</p><form id="computerFilePathForm" class="computerFilePath"><input id="computerFilePath" class="ovRaw" aria-label="${I18N.tr('文件路径')}" placeholder="${I18N.tr('输入路径')}" value="${esc(state.path)}" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" data-computer-complete title="Tab">${I18N.tr('补全')} ⇥</button><button type="submit">${I18N.tr('前往')}</button></form><div id="computerFileCompletions"></div><div class="computerFileNav"><button type="button" data-computer-path="${esc(dir?.parent ?? '')}" data-computer-directory="true" ${dir?.parent == null ? 'disabled' : ''}>${I18N.tr('返回上一级')}</button><button type="button" data-computer-root>${I18N.tr('根目录')}</button></div><label class="opt computerFileHidden"><span class="lbl">${I18N.tr('不显示隐藏文件和文件夹')}</span><input id="computerFileHideHidden" type="checkbox" role="switch"${state.hideHidden ? ' checked' : ''}><span class="switch${state.hideHidden ? ' on' : ''}" aria-hidden="true"></span></label>${actions}<p id="computerFileStatus" class="hint${state.error ? ' err' : ''}" role="status">${esc(I18N.tr(state.message))}</p>${rows || (!state.message ? `<div class="hint">${I18N.tr('此目录暂无可显示的文件')}</div>` : '')}`);
+  const choosing = !!state.project?.choose;
+  const ready = state.project && dir && !state.message && !state.error && state.path === dir.path;
+  let actions = '';
+  if (choosing) {
+    if (ready && dir.path) actions = `<button class="opt" data-computer-project="select">${I18N.tr('选择此文件夹')}</button>`;
+    actions += `<button class="opt" data-computer-project="back">${I18N.tr('返回授权设置')}</button>`;
+  } else if (ready) {
+    actions = '<button class="opt" data-computer-project="open">打开此文件夹</button><button class="opt" data-computer-project="chat">在此项目新建会话</button><button class="opt" data-computer-project="new">新建项目并创建会话</button>';
+  }
+  openSheet('computer-files', `<h3>${I18N.tr(state.project ? '选择文件夹' : '打开文件')}</h3><p class="hint ovRaw">${esc(state.computer.name + context)}</p><form id="computerFilePathForm" class="computerFilePath"><input id="computerFilePath" class="ovRaw" aria-label="${I18N.tr('文件路径')}" placeholder="${I18N.tr('输入路径')}" value="${esc(state.path)}" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" data-computer-complete title="Tab">${I18N.tr('补全')} ⇥</button><button type="submit">${I18N.tr('前往')}</button></form><div id="computerFileCompletions"></div><div class="computerFileNav"><button type="button" data-computer-path="${esc(dir?.parent ?? '')}" data-computer-directory="true" ${dir?.parent == null ? 'disabled' : ''}>${I18N.tr('返回上一级')}</button><button type="button" data-computer-root>${I18N.tr('根目录')}</button></div><label class="opt computerFileHidden"><span class="lbl">${I18N.tr('不显示隐藏文件和文件夹')}</span><input id="computerFileHideHidden" type="checkbox" role="switch"${state.hideHidden ? ' checked' : ''}><span class="switch${state.hideHidden ? ' on' : ''}" aria-hidden="true"></span></label>${actions ? `<div class="computerFileActions">${actions}</div>` : ''}<p id="computerFileStatus" class="hint${state.error ? ' err' : ''}" role="status">${esc(I18N.tr(state.message))}</p>${rows || (!state.message ? `<div class="hint">${I18N.tr('此目录暂无可显示的文件')}</div>` : '')}`);
   $('sheet').scrollTop = state.scroll;
   if (selection) { $('computerFilePath').focus(); $('computerFilePath').setSelectionRange(...selection); }
   else if (state.focusPath) { $('computerFilePath').focus(); state.focusPath = false; }
@@ -707,7 +729,7 @@ $('title').onclick = () => {
   send({ t: 'windows' }); showWindows();
 };
 
-const MENU_TITLE = { effort: '选择思考强度', mode: '选择模式', model: '选择模型', history: '历史对话', permission: '权限', 'codex-run': '执行位置', 'codex-chat': '会话操作', 'fusion-lead': 'Fusion Lead', 'fusion-effort': 'Fusion Effort', 'fusion-sidekick': 'Fusion Sidekick' };
+const MENU_TITLE = { effort: '选择思考强度', fast: '选择速度', mode: '选择模式', model: '选择模型', history: '历史对话', permission: '权限', 'codex-run': '执行位置', 'codex-chat': '会话操作', 'fusion-lead': 'Fusion Lead', 'fusion-effort': 'Fusion Effort', 'fusion-sidekick': 'Fusion Sidekick' };
 const PERM_LABEL = {
   'Ask for approval': ['每次询问', '改外部文件和上网前都会询问'],
   'Approve for me': ['代为批准', '只在可能不安全时询问'],
@@ -746,19 +768,19 @@ const modeDesc = it => (I18N.lang === 'zh' && MODE_ZH[it.label]) || it.desc;
 const menuCachePrefix = () => `${currentApp === 'codex' ? `${currentComputer()?.key || ''}|${connGen}|` : ''}${currentApp}|${viewSel}|`;
 const menuCacheKey = kind => `${menuCachePrefix()}${kind}`;
 function requestMenu(kind, loadingMsg) {
-  clearTimeout(menuRefreshTimer);
+  cancelAnimationFrame(menuRefreshFrame);
   if (kind === 'model' || kind === 'effort') {
     const state = capabilityState(kind);
     if (!state.available) return showMenuError(kind, state.reason);
   }
-  const cached = menuCache.get(menuCacheKey(kind));
+  const cached = currentApp === 'codex' && ['permission', 'fast'].includes(kind) ? null : menuCache.get(menuCacheKey(kind));
   if (cached) {
     const localNavigation = currentApp === 'codex' && sheetKind === 'menu'
       && ['model', 'effort'].includes(menuSheetKind) && ['model', 'effort'].includes(kind) && menuSheetKind !== kind;
     menuRequest++;
     if (currentApp === 'codex') menuPending = null;
     showMenu(kind, cached.items, cached.max, cached.fusion, cached.fast, cached.model, !localNavigation, cached.pricing);
-    if (!localNavigation) menuRefreshTimer = setTimeout(() => send({ t: 'openMenu', kind }), 150);
+    if (!localNavigation) menuRefreshFrame = requestAnimationFrame(() => send({ t: 'openMenu', kind }));
   } else {
     status(loadingMsg);
     menuSheetKind = kind;
@@ -773,7 +795,7 @@ function showMenuError(kind, message) {
   status(message, false);
 }
 function showMenu(kind, items, max, fusion, fast, model, refreshing, pricing) {
-  finishPending(['读取思考强度…', '读取权限…', '读取模式列表…', '读取模型列表…', '读取历史对话…', '设置中…']);
+  finishPending(['读取思考强度…', '读取权限…', '读取模式列表…', '读取模型列表…', '读取历史对话…', '读取速度…', '设置中…']);
   menuSheetKind = kind;
   const picking = /^fusion-(lead|effort|sidekick)$/.test(String(kind || ''));
   if (kind === 'effort' || kind === 'fusion-effort') items = sortedEfforts(items || []);
@@ -784,18 +806,27 @@ function showMenu(kind, items, max, fusion, fast, model, refreshing, pricing) {
   const part = picking ? kind.slice(7) : '';
   const rows = (items || []).map(it => {
     const perm = kind === 'permission' ? PERM_LABEL[it.label] : null;
+    const speedOption = currentApp === 'codex' && kind === 'fast';
+    const detail = speedOption ? it.description : it.desc && modeDesc(it);
     const effort = kind === 'effort' ? { low: '低', medium: '中', high: '高', xhigh: '很高', ultra: '最高', max: '最大', 'extra high': '很高' }[it.label.toLowerCase()] : '';
     const shown = perm ? `${esc(perm[0])}<span class="sub">${esc(perm[1])}</span>` : effort ? `${esc(effort)} · ${esc(it.label)}` : esc(it.label);
     const pick = picking
       ? `<button class="opt ${it.checked ? 'cur' : ''}" data-fusion-pick="${esc(part)}" data-label="${esc(it.label)}"><span class="lbl">${esc(it.label)}${modelPricingHtml(it.pricing, it.checked)}</span></button>`
-      : `<button class="opt ${it.checked ? 'cur' : ''}" data-kind="${kind}" data-label="${esc(it.label)}"${currentApp === 'codex' && kind === 'model' ? ` data-model-id="${esc(it.id)}"` : ''}><span class="lbl">${shown}${it.desc ? `<span class="sub">${esc(modeDesc(it))}</span>` : ''}${modelPricingHtml(it.pricing, it.checked)}</span>${it.label === 'Bypass Permissions' ? '<span class="tag" style="color:var(--warn)">⚠</span>' : ''}</button>`;
+      : `<button class="opt ${it.checked ? 'cur' : ''}" data-kind="${kind}" data-label="${esc(it.label)}"${it.disabled ? ' disabled' : ''}${speedOption ? ` data-speed-id="${esc(it.id ?? '')}"` : ''}${currentApp === 'codex' && kind === 'model' ? ` data-model-id="${esc(it.id)}"` : ''}><span class="lbl">${shown}${detail ? `<span class="sub">${esc(detail)}</span>` : ''}${modelPricingHtml(it.pricing, it.checked)}</span>${it.label === 'Bypass Permissions' ? '<span class="tag" style="color:var(--warn)">⚠</span>' : ''}</button>`;
     return it.params ? `<div class="optRow">${pick}<button class="paramBtn" data-params="${esc(it.id)}" data-plabel="${esc(it.label)}">参数</button></div>` : pick;
   }).join('');
   const agentRow = '';
-  const fastRow = supportsCapability('fast') && fast && !fusion ? `<button class="opt" data-fast="${fast.on ? 'off' : 'on'}" data-fast-menu="${kind}"><span class="lbl">Fast 模式${fast.description ? `<span class="sub">${esc(fast.description)}</span>` : ''}</span><span class="switch ${fast.on ? 'on' : ''}"></span></button>` : '';
+  const speed = currentApp === 'codex' ? fast?.items : null;
+  const selectedSpeed = speed?.find(row => row.checked)?.label;
+  const fastRow = supportsCapability('fast') && fast && !fusion && kind !== 'fast'
+    ? speed ? `<button class="opt" data-speed-open><span class="lbl">速度${selectedSpeed ? `<span class="sub">${esc(selectedSpeed)}</span>` : ''}</span></button>`
+      : `<button class="opt" data-fast="${fast.on ? 'off' : 'on'}" data-fast-menu="${kind}"><span class="lbl">Fast 模式${fast.description ? `<span class="sub">${esc(fast.description)}</span>` : ''}</span><span class="switch ${fast.on ? 'on' : ''}"></span></button>`
+    : '';
   const effortState = capabilityState('effort');
   const effortEntry = kind === 'model' && !fusion && supportsCapability('effort') ? `<button class="opt" data-effort-open ${effortState.available ? '' : 'disabled'}><span class="lbl">思考强度<span class="sub">${esc(effortState.reason || lastChat?.effort || '')}</span></span></button>` : '';
-  const navigation = picking ? '<button class="opt" data-model-back>← 返回模型配置</button>' : kind === 'effort' ? `<button class="opt" data-model-back>← 返回模型列表</button><p>${esc(model || lastChat?.model || '')}</p>${!items?.length ? '<p class="hint">这个模型没有可选的思考强度。</p>' : ''}` : '';
+  const navigation = picking ? '<button class="opt" data-model-back>← 返回模型配置</button>'
+    : kind === 'fast' ? '<button class="opt" data-model-back>← 返回模型列表</button>'
+    : kind === 'effort' ? `<button class="opt" data-model-back>← 返回模型列表</button><p>${esc(model || lastChat?.model || '')}</p>${!items?.length ? '<p class="hint">这个模型没有可选的思考强度。</p>' : ''}` : '';
   const done = kind === 'effort' && currentApp !== 'cursor' ? '<button class="opt" data-model-done>完成</button>' : '';
   const priceSummary = kind === 'effort' && pricing && !items?.length ? `<div class="hint">${modelPricingHtml(pricing, true)}</div>` : '';
   openSheet('menu', `<h3>${MENU_TITLE[kind] || ''}${refreshing ? ' <span class="hint">更新中…</span>' : ''}</h3>` + navigation + agentRow + (picking ? '' : fusionBlock(fusion)) + effortEntry + fastRow + maxRow + rows + priceSummary + done);
@@ -1099,12 +1130,14 @@ function fmtTok(n) {
 function buildPerfPanel(panel, info) {
   const row = (label, val) => '<div class="perf-row"><span class="perf-key">' + label + '</span><span class="perf-val">' + esc(val) + '</span></div>';
   const tokens = info.tokens;
+  const cacheRate = info.source === 'codex' && Number.isFinite(tokens?.input) && tokens.input > 0
+    && Number.isFinite(tokens.cacheRead) ? Math.round(tokens.cacheRead / tokens.input * 1000) / 10 : info.cacheRate;
   const token = value => value == null ? info.busy ? '待返回' : '—' : fmtTok(value);
   panel.innerHTML = row(info.label, info.speed) + (info.interval ? row('统计区间', fmtDuration(info.intervalMs)) : '')
     + row('耗时', fmtDuration(info.durationMs))
     + row('输入 token', token(tokens?.input)) + row('输出 token', token(tokens?.output))
     + row('推理 token', token(tokens?.reasoning)) + row('缓存读取 token', token(tokens?.cacheRead)) + row('缓存写入 token', token(tokens?.cacheWrite))
-    + row('缓存命中率', info.cacheRate == null ? info.busy ? '待返回' : '—' : info.cacheRate + '%')
+    + row('缓存命中率', cacheRate == null ? info.busy ? '待返回' : '—' : cacheRate + '%')
     + row('模型', info.model || '—');
 }
 function renderPerfChip(info) {
@@ -1193,7 +1226,7 @@ function renderQuota(m) {
   $('quotaMeters').classList.toggle('devinLimits', currentApp === 'devin' && bars.length > 1);
   const when = m.updated ? new Date(m.updated).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   if (m.missing || !bars.length) {
-    $('quotaMeters').title = (m.missing ? '没有额度数据' : '没有额度指标') + (when ? ` · 更新于 ${when}` : '');
+    $('quotaMeters').title = (m.detail || (m.missing ? '没有额度数据' : '没有额度指标')) + (when ? ` · 更新于 ${when}` : '');
     $('quotaMeters').innerHTML = `<button class="meter" type="button"><span class="track"></span><span class="meterText"><span class="meterLabel">额度</span><b>未获取</b></span></button>`;
     $('quotaMeters').querySelector('button').onclick = () => showUsageDetails('quota');
     return;
@@ -1342,13 +1375,116 @@ function showViewportTrace() {
   $('viewportTraceBack').onclick = showMainMenu;
 }
 
+function bindAutostartSwitch(row, computer) {
+  const label = row.querySelector('.sub');
+  const thumb = row.querySelector('.switch');
+  const caption = message => { label.textContent = [computer?.name, I18N.tr(message)].filter(Boolean).join(' · '); };
+  if (!computer?.relay) return caption('请先连接电脑');
+  const current = () => row.isConnected && currentComputer()?.key === computer.key;
+  async function readOrSet(enabled) {
+    if (!current()) return;
+    row.disabled = true;
+    row.setAttribute('aria-busy', 'true');
+    caption(enabled === undefined ? '正在读取自启动状态…' : '正在设置自启动…');
+    const options = { computer, timeout: 20000 };
+    try {
+      const response = enabled === undefined ? await api('/api/autostart', options) : await post('/api/autostart', { enabled }, options);
+      if (response.status === 404) throw new Error('请更新电脑中继以设置自启动');
+      const state = await response.json();
+      if (!response.ok || typeof state.enabled !== 'boolean') throw new Error(state.error || '无法读取电脑的自启动状态');
+      if (!current()) return;
+      row.setAttribute('aria-checked', String(state.enabled));
+      thumb.classList.toggle('on', state.enabled);
+      caption(state.trigger === 'boot' ? '随系统启动中继' : '登录后启动中继');
+      row.onclick = () => readOrSet(!state.enabled);
+      row.disabled = false;
+    } catch (error) {
+      if (current()) caption(error instanceof TypeError || error.name === 'AbortError' ? '电脑未响应，请重新打开菜单' : error.message);
+    } finally {
+      if (current()) row.removeAttribute('aria-busy');
+    }
+  }
+  readOrSet();
+}
+
+function showHubSettings() {
+  const computer = currentComputer();
+  if (!computer) return;
+  openSheet('hub-settings', `<h3>自建 Hub</h3><p class="hint" id="hubConnectionState" role="status">正在读取…</p>
+    <form id="hubPairForm" class="terminalSizeForm" hidden>
+      <label>Hub URL<input name="url" type="url" placeholder="https://hub.example.com" required></label>
+      <label>一次性配对码<input name="code" type="password" autocomplete="off" required></label>
+      <label><input name="control" type="checkbox">允许控制 Agent、文件和终端</label>
+      <button type="submit">连接并申请配对</button>
+    </form>
+    <div id="hubPairedActions" class="askBtns" hidden><button id="hubDisconnect" type="button">断开本机</button></div>
+    <div id="hubDeviceList"></div>`);
+  const connection = $('hubConnectionState');
+  const form = $('hubPairForm');
+  const submit = form.querySelector('[type=submit]');
+  const disconnect = $('hubDisconnect');
+  const states = { disabled: '未连接', connecting: '连接中', approval_pending: '等待 Hub 机主批准',
+    online: '在线', offline: '离线，正在重新连接', managed_elsewhere: '由另一已配对入口管理',
+    local_authorization_revoked: '本机授权已失效', device_not_paired: 'Hub 配对已失效',
+    hub_identity_changed: 'Hub 身份已变更', unsupported_protocol_version: 'Hub 协议版本不兼容',
+    connection_replaced: '同一设备已通过另一实例连接 Hub' };
+  const errors = { hub_wss_required: '请输入有效的 HTTPS 或 WSS 地址', invalid_hub_pairing: '请检查一次性配对码',
+    hub_disconnect_before_pairing: '请先断开现有 Hub', hub_local_authorization_required: '此入口没有管理权限' };
+  const current = () => connection.isConnected && sheetKind === 'hub-settings' && currentComputer()?.key === computer.key;
+  let busy = false;
+  const update = async action => {
+    if (busy || !current()) return;
+    busy = true;
+    submit.disabled = disconnect.disabled = true;
+    try {
+      const res = action ? await post('/api/hub', action, { computer }) : await api('/api/hub', { computer });
+      const data = await res.json();
+      if (!current()) return;
+      if (!res.ok) throw Error(errors[data.error] || '无法连接电脑上的 Hub 设置');
+      const managing = data.state !== 'managed_elsewhere';
+      const active = managing && data.state !== 'disabled';
+      connection.textContent = (states[data.state] || '无法读取状态') + (active && data.url ? ' · ' + data.url : '')
+        + (data.state === 'approval_pending' && data.binding_fingerprint ? ' · ' + data.binding_fingerprint : '');
+      form.hidden = !managing || active;
+      $('hubPairedActions').hidden = !active;
+      if (form.hidden) form.elements.code.value = '';
+      if (!active && data.url && !form.elements.url.value) form.elements.url.value = data.url;
+      $('hubDeviceList').innerHTML = (data.devices || []).map(row =>
+        `<div class="opt"><span class="lbl">${esc(row.name)}</span><span class="tag">${row.online ? '在线' : '离线'}</span></div>`).join('');
+    } catch (error) {
+      if (current()) connection.textContent = error instanceof TypeError ? '无法读取电脑上的 Hub 设置' : error.message;
+    } finally {
+      busy = false;
+      submit.disabled = disconnect.disabled = false;
+    }
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const { url, code, control } = form.elements;
+    void update({ action: 'pair', url: url.value.trim(), code: code.value.trim(), control: control.checked });
+  };
+  disconnect.onclick = () => void update({ action: 'disconnect' });
+  const poll = async () => {
+    await update();
+    if (current()) setTimeout(poll, 3000);
+  };
+  void poll();
+}
+
 let usageTimer = null;
 function showMainMenu() {
+  const home = !document.body.classList.contains('conv');
+  const computer = home ? currentComputer() : null;
+  const phone = home ? null : currentPhoneChat();
+  const phoneItem = phone ? `<button class="opt" type="button" data-phone-chat-panel><span class="lbl">${I18N.tr('手机画面与手动操作')}<span class="sub" data-phone-menu-status></span></span></button>` : '';
   const fusionRun = activeFusionController || currentApp === 'fusion' ? currentFusionRun() : null;
   const fusionItem = fusionRun ? `<button class="opt" data-fusion-config data-computer="${esc(fusionRun.computer)}" data-fusion-run="${esc(fusionRun.id)}"><span class="lbl">${I18N.tr(fusionRun.main.bindingId ? '工作台设置' : '启用主 Agent')}</span></button>` : '';
   const startConversation = store.get('start-view') === 'conversation';
   const entryItem = `<div class="opt"><span class="lbl">默认进入<span class="sub">下次打开或刷新生效</span></span><div class="agentSessionFilter${startConversation ? ' common' : ''}" style="width:176px;max-width:70%;margin:0" role="group" aria-label="${esc(I18N.tr('默认进入'))}"><button type="button" data-start-view="overview" aria-pressed="${!startConversation}" style="padding:4px 2px">${I18N.tr('缩略图')}</button><button type="button" data-start-view="conversation" aria-pressed="${startConversation}" style="padding:4px 2px">${I18N.tr('会话内容')}</button></div></div>`;
-  const manageItem = !document.body.classList.contains('conv') && ovS.level !== 'projects'
+  // Projects and Favorites are now Overview filters; batch management remains
+  // available for their visible sessions. Work and Device views aren't session
+  // collections and must not expose a misleading batch action.
+  const manageItem = !document.body.classList.contains('conv') && ovIsOverview()
     ? '<button class="opt" data-act="overviewBatch"><span class="lbl">批量管理会话</span></button>' : '';
   const notifyItem = `<button class="opt" id="notifySwitchRow" data-act="notifyToggle" role="switch" aria-checked="${notifyOn}"><span class="lbl">开启通知<span class="sub">Agent 完成或等你确认时提醒</span></span><span class="switch${notifyOn ? ' on' : ''}" aria-hidden="true"></span></button>`;
   const autoLaunchOn = store.get('conn-auto-launch') === '1';
@@ -1357,9 +1493,10 @@ function showMainMenu() {
     ? `<button class="opt" data-act="appUpdate"><span class="lbl">更新安卓 App（v${esc(appVersion)} → v${esc(apkUpdate())}）</span><span class="tag">新</span></button>`
     : `<button class="opt" data-act="appUpdate"><span class="lbl">检查 App 更新（当前 v${esc(appVersion)}）</span></button>`;
   const appName = currentAppName;
+  const permission = lastChat?.permission || (currentApp === 'devin' ? lastChat?.mode : null);
   const modelItems = `
     ${currentApp === 'cursor' && lastChat?.mode ? `<button class="opt" data-act="mode"><span class="lbl">${I18N.tr('模式')}<span class="sub">${esc(lastChat.mode === 'Bypass Permissions' ? '⚠ 绕过权限' : lastChat.mode)}</span></span></button>` : ''}
-    ${lastChat?.permission || (currentApp === 'devin' && lastChat?.mode) ? `<button class="opt" data-act="permission"><span class="lbl">权限模式<span class="sub">${esc(lastChat.permission || lastChat.mode)}</span></span></button>` : ''}
+    ${permission || currentApp === 'codex' && windowReady ? `<button class="opt" data-act="permission"><span class="lbl">权限模式${permission ? `<span class="sub">${esc(permission)}</span>` : ''}</span></button>` : ''}
     <button class="opt" data-act="screen"><span class="lbl">画面<span class="sub">查看绘图与仿真窗口</span></span></button>
     ${currentApp === 'codex' ? '<button class="opt" data-act="codexRetryMenu"><span class="lbl">Codex 自动重试<span class="sub">' + (codexAutoRetryEnabled() ? `已开启 · 最多 ${codexAutoRetryCount()} 次` : '已关闭') + '</span></span><span class="tag">›</span></button>' : ''}
     ${supportsCapability('settings') ? '<button class="opt" data-act="settings"><span class="lbl">设置</span></button>' : ''}
@@ -1367,10 +1504,12 @@ function showMainMenu() {
     ${lastChat?.changed && !lastChat?.readonly ? `<button class="opt" data-act="toggleChanges"><span class="lbl">${hiddenChangeNotices.has(changeNoticeKey()) ? '显示改动' : '隐藏改动提示'}</span></button>` : ''}`;
   const connectionItems = `
     <button class="opt" data-act="agentManager"><span class="lbl">Agent 管理<span class="sub">检测安装状态、选择并启动 Agent</span></span></button>
+    ${home ? '<button class="opt" id="menuAutostartRow" type="button" role="switch" aria-checked="false" disabled><span class="lbl">开机启动<span class="sub" aria-live="polite"></span></span><span class="switch" aria-hidden="true"></span></button>' : ''}
     ${connItems}
     ${inApp ? '<button class="opt" data-act="changeUrl"><span class="lbl">更换 App 地址</span></button>' : ''}
     <button class="opt" data-act="reconnect"><span class="lbl">重新连接</span></button>
     <button class="opt" data-act="devices"><span class="lbl">已配对设备</span></button>
+    <button class="opt" data-act="hubSettings"><span class="lbl">自建 Hub</span></button>
     <button class="opt" data-act="logout"><span class="lbl">删除这台电脑</span></button>`;
   const settingsItems = `
     ${iosApp && !window.AgentRemoteApp?.pushRegister ? '' : notifyItem}
@@ -1380,10 +1519,12 @@ function showMainMenu() {
     <button class="opt" data-act="cache"><span class="lbl">会话缓存<span class="sub">手机上保存的对话记录，可折叠、可清除</span></span></button>
     <button class="opt" data-act="lang"><span class="lbl">语言 / Language<span class="sub">中文 · English（${I18N.lang === 'en' ? 'English' : '中文'}）</span></span></button>
     <button class="opt" id="viewportTraceEntry"><span class="lbl">页面布局记录</span></button>`;
-  openSheet('main', `<div class="mainMenuHeader"><h3>菜单</h3><div class="mainMenuActions"><button class="menuHeaderAction" data-act="transfer" aria-label="${esc(I18N.tr('文件传输'))}" title="${esc(I18N.tr('文件传输'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4 4 4M17 8v12m0 0 4-4m-4 4-4-4"/></svg></button><button class="menuHeaderAction" data-act="localVoiceMenu" aria-label="${esc(I18N.tr('语音输入'))}" title="${esc(I18N.tr('语音输入'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button class="menuHeaderAction menuComputer" data-act="computers" aria-label="${esc(I18N.tr('电脑'))}" title="${esc(I18N.tr('电脑'))}">${CONN_HOST_SVG}</button></div></div>${entryItem}${manageItem}${fusionItem}${document.body.classList.contains('conv') ? menuGroup('model', '模型', (appName ? `<div class="pSec">${esc(appName)}</div>` : '') + modelItems) : ''}
+  openSheet('main', `<div class="mainMenuHeader"><h3>菜单</h3><div class="mainMenuActions"><button class="menuHeaderAction" data-act="transfer" aria-label="${esc(I18N.tr('文件传输'))}" title="${esc(I18N.tr('文件传输'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4 4 4M17 8v12m0 0 4-4m-4 4-4-4"/></svg></button><button class="menuHeaderAction" data-act="localVoiceMenu" aria-label="${esc(I18N.tr('语音输入'))}" title="${esc(I18N.tr('语音输入'))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button class="menuHeaderAction menuComputer" data-act="computers" aria-label="${esc(I18N.tr('电脑'))}" title="${esc(I18N.tr('电脑'))}">${CONN_HOST_SVG}</button></div></div>${entryItem}${manageItem}${fusionItem}${phoneItem}${document.body.classList.contains('conv') ? menuGroup('model', '模型', (appName ? `<div class="pSec">${esc(appName)}</div>` : '') + modelItems) : ''}
     ${menuGroup('general', '通用', menuGroup('connection', 'Agent 与连接', connectionItems, false)
       + menuGroup('settings', '应用设置与帮助', settingsItems, false))}<p class="hint">网页版本 ${esc(APP_VERSION)}</p>`);
   $('viewportTraceEntry').onclick = showViewportTrace;
+  if (phone) bindPhoneChatMenu($('sheet').querySelector('[data-phone-chat-panel]'), phone);
+  if (home) bindAutostartSwitch($('menuAutostartRow'), computer);
 }
 $('menuBtn').onclick = showMainMenu;
 
